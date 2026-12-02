@@ -1,18 +1,4 @@
-"""AO-LACCP scientific paired-evaluation prototype.
-
-This is a transparent synthetic simulation harness, NOT a production validation.
-It trains a tabular Q-learning policy on training scenarios, freezes it, and
-compares it with a fixed-threshold baseline on independent held-out scenarios.
-Both policies receive the same scenario inputs and share one outcome simulator.
-
-IMPORTANT: action effectiveness, scenario distributions, latency equation, and
-reward weights are explicit assumptions. Justify/calibrate them and conduct
-sensitivity analyses before using results as dissertation evidence.
-
-Run:
-    pip install streamlit pandas numpy scipy matplotlib cryptography
-    streamlit run main.py
-"""
+"""AO-LACCP Experiment 2 revision: matched comparator, audit and reproducibility."""
 from __future__ import annotations
 
 import hashlib
@@ -25,7 +11,10 @@ from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import streamlit as st
+try:
+    import streamlit as st
+except ImportError:
+    st = None
 from scipy import stats
 
 try:
@@ -48,13 +37,6 @@ def compatible_boxplot(ax, data, labels, **kwargs):
 # emitted Streamlit commands. Calling st.set_page_config() here would raise a
 # StreamlitAPIException and prevent Full Code 3 from rendering. Configure the
 # page only when this file is launched directly with `streamlit run main.py`.
-if __name__ == "__main__":
-    st.set_page_config(
-        page_title="AO-LACCP Scientific Paired Evaluation",
-        page_icon="🛡️",
-        layout="wide",
-    )
-
 # Actions and MDP values copied from the current AO-LACCP full-framework code.
 # Outcome effects below are an explicit evaluation bridge, not present in the original artifact.
 ACTIONS = ("Monitor", "Mitigate", "Escalate")
@@ -336,7 +318,6 @@ def train_q_policy(
     seed: int,
     episodes: int,
     steps_per_episode: int,
-    weights: Dict[str, float],
     alpha: float,
     gamma: float,
     epsilon: float,
@@ -346,7 +327,7 @@ def train_q_policy(
     """Train the artifact-aligned state/action/reward/transition Q-learning policy."""
     rng = np.random.default_rng(seed)
     states = ["Low", "Medium", "High"]
-    q = pd.DataFrame(0.0, index=states, columns=ACTIONS)
+    q = np.zeros((3, 3), dtype=float)
 
     for _ in range(episodes):
         state = str(rng.choice(states))
@@ -354,19 +335,19 @@ def train_q_policy(
             if rng.random() < epsilon:
                 action = str(rng.choice(ACTIONS))
             else:
-                values = q.loc[state].to_numpy(dtype=float)
+                values = q[states.index(state)]
                 best = np.flatnonzero(np.isclose(values, values.max()))
                 action = ACTIONS[int(rng.choice(best))]
 
             reward = reward_for(state, action, reward_scale)
             next_state = mdp_transition(state, rng, transition_mix)
-            old_value = float(q.loc[state, action])
-            q.loc[state, action] = old_value + alpha * (
-                reward + gamma * float(q.loc[next_state].max()) - old_value
+            old_value = float(q[states.index(state), ACTIONS.index(action)])
+            q[states.index(state), ACTIONS.index(action)] = old_value + alpha * (
+                reward + gamma * float(q[states.index(next_state)].max()) - old_value
             )
             state = next_state
 
-    return q
+    return pd.DataFrame(q, index=states, columns=ACTIONS)
 
 
 def mdp_transition_table(transition_mix: float = 1.0) -> pd.DataFrame:
@@ -393,279 +374,6 @@ def mdp_transition_table(transition_mix: float = 1.0) -> pd.DataFrame:
 
 def q_policy(s: Scenario, q: pd.DataFrame) -> str:
     return str(q.loc[state_of(s)].idxmax())
-
-
-def evaluate(
-    seed: int,
-    n_runs: int,
-    n_per_run: int,
-    q: pd.DataFrame,
-    effectiveness_scale: float = 1.0,
-    transition_noise_scale: float = 1.0,
-    calibration_factors: Dict[str, float] | None = None,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    rows = []
-
-    for run in range(1, n_runs + 1):
-        scenarios = generate_scenarios(
-            seed + run * 100_003, run, n_per_run
-        )
-        for scenario in scenarios:
-            policies = (
-                ("Baseline", baseline_policy(scenario)),
-                (
-                    "AO-LACCP artifact-aligned Q-learning",
-                    q_policy(scenario, q),
-                ),
-            )
-            for policy_name, action in policies:
-                rows.append({
-                    **asdict(scenario),
-                    "policy": policy_name,
-                    "selected_action": action,
-                    **outcome(
-                        scenario,
-                        action,
-                        effectiveness_scale,
-                        transition_noise_scale,
-                        calibration_factors,
-                    ),
-                })
-
-    detail = pd.DataFrame(rows)
-    key = ["run_id", "scenario_id"]
-    counts = detail.groupby(key)["policy"].nunique()
-    if not counts.eq(2).all():
-        raise RuntimeError(
-            "Pairing check failed: each scenario must have both policies."
-        )
-
-    input_columns = [
-        "threat_type", "threat_severity", "initial_risk", "workload",
-        "network_load", "network_noise", "threat_signal",
-        "crypto_pressure", "service_capacity",
-    ]
-    for column in input_columns:
-        if detail.groupby(key)[column].nunique().max() != 1:
-            raise RuntimeError(
-                f"Pairing check failed: input {column} differs within a pair."
-            )
-
-    metrics = [
-        "resulting_risk",
-        "simulated_latency_ms",
-        "service_impact_proxy",
-        "action_cost_proxy",
-        "selected_action_code",
-    ]
-    wide = detail.pivot(index=key, columns="policy", values=metrics)
-    wide.columns = [f"{metric}__{policy}" for metric, policy in wide.columns]
-    wide = wide.reset_index()
-
-    for metric in metrics:
-        wide[f"{metric}__diff_AO_minus_baseline"] = (
-            wide[f"{metric}__AO-LACCP artifact-aligned Q-learning"]
-            - wide[f"{metric}__Baseline"]
-        )
-
-    return detail, wide
-
-
-def holm_adjust(p_values: List[float]) -> List[float]:
-    """Holm step-down family-wise error correction; preserves input order."""
-    p = np.asarray(p_values, dtype=float)
-    adjusted = np.full(len(p), np.nan)
-    valid = np.flatnonzero(np.isfinite(p))
-
-    if len(valid) == 0:
-        return adjusted.tolist()
-
-    order = valid[np.argsort(p[valid])]
-    running = 0.0
-    number_tests = len(order)
-
-    for rank, index in enumerate(order):
-        value = min(1.0, (number_tests - rank) * p[index])
-        running = max(running, value)
-        adjusted[index] = running
-
-    return adjusted.tolist()
-
-
-def summarize_runs(
-    wide: pd.DataFrame,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Primary inference uses independent run-level means, not scenario pseudoreplication."""
-    metrics = [
-        ("resulting_risk", "Risk (lower is better)"),
-        ("simulated_latency_ms", "Simulated latency (ms; lower is better)"),
-        ("service_impact_proxy", "Service-impact proxy (lower is better)"),
-        ("action_cost_proxy", "Action-cost proxy (lower is better)"),
-    ]
-    diff_columns = [
-        f"{metric}__diff_AO_minus_baseline"
-        for metric, _ in metrics
-    ]
-    run_means = (
-        wide.groupby("run_id")[diff_columns].mean().reset_index()
-    )
-    rows = []
-    raw_p_values = []
-
-    for metric, label in metrics:
-        differences = run_means[
-            f"{metric}__diff_AO_minus_baseline"
-        ].to_numpy(float)
-        n = len(differences)
-        mean_difference = float(np.mean(differences))
-        sd = (
-            float(np.std(differences, ddof=1))
-            if n > 1 else np.nan
-        )
-        se = sd / np.sqrt(n) if n > 1 else np.nan
-        critical = (
-            float(stats.t.ppf(0.975, n - 1))
-            if n > 1 else np.nan
-        )
-        low, high = (
-            (mean_difference - critical * se,
-             mean_difference + critical * se)
-            if n > 1 else (np.nan, np.nan)
-        )
-
-        if n > 1 and sd > 0:
-            t_stat, p_value = stats.ttest_1samp(
-                differences, 0.0
-            )
-            effect_size = mean_difference / sd
-        else:
-            t_stat, p_value, effect_size = np.nan, np.nan, np.nan
-
-        bootstrap_rng = np.random.default_rng(81000 + len(rows))
-        if n > 1:
-            bootstrap = np.mean(
-                bootstrap_rng.choice(
-                    differences, size=(10000, n), replace=True
-                ),
-                axis=1,
-            )
-            bootstrap_low, bootstrap_high = np.quantile(
-                bootstrap, [0.025, 0.975]
-            )
-        else:
-            bootstrap_low, bootstrap_high = np.nan, np.nan
-
-        raw_p_values.append(
-            float(p_value) if np.isfinite(p_value) else np.nan
-        )
-        rows.append({
-            "Metric": label,
-            "Independent runs (N)": n,
-            "Mean run-level paired difference (AO - baseline)": mean_difference,
-            "95% t CI low": low,
-            "95% t CI high": high,
-            "95% run-bootstrap CI low": bootstrap_low,
-            "95% run-bootstrap CI high": bootstrap_high,
-            "Run-level Cohen dz": effect_size,
-            "Paired run-level t statistic": t_stat,
-            "Raw p-value": p_value,
-        })
-
-    adjusted = holm_adjust(raw_p_values)
-    for row, adjusted_p in zip(rows, adjusted):
-        row["Holm-adjusted p-value"] = adjusted_p
-
-    return pd.DataFrame(rows), run_means
-
-
-def paired_repeated_measures_anova(detail: pd.DataFrame) -> pd.DataFrame:
-    """For two repeated conditions, the repeated-measures ANOVA test is equivalent to paired t."""
-    rows = []
-    metrics = [
-        ("resulting_risk", "Cyber risk"),
-        ("simulated_latency_ms", "Response latency"),
-    ]
-
-    for metric, label in metrics:
-        repeated = (
-            detail.groupby(["run_id", "policy"])[metric]
-            .mean()
-            .unstack("policy")
-        )
-        if (
-            "Baseline" not in repeated
-            or "AO-LACCP artifact-aligned Q-learning" not in repeated
-        ):
-            continue
-
-        paired = repeated[
-            ["Baseline", "AO-LACCP artifact-aligned Q-learning"]
-        ].dropna()
-        if len(paired) < 2:
-            continue
-
-        t_stat, p_value = stats.ttest_rel(
-            paired["AO-LACCP artifact-aligned Q-learning"],
-            paired["Baseline"],
-        )
-        rows.append({
-            "Outcome": label,
-            "Independent run pairs": len(paired),
-            "F statistic (repeated-measures; 1, N-1 df)": float(t_stat ** 2),
-            "df1": 1,
-            "df2": len(paired) - 1,
-            "p-value": float(p_value),
-            "Interpretation note": (
-                "Run-level paired analysis; model-based synthetic outcome."
-            ),
-        })
-
-    return pd.DataFrame(rows)
-
-
-def exploratory_risk_regression(
-    detail: pd.DataFrame,
-    wide: pd.DataFrame,
-) -> Tuple[pd.DataFrame, float]:
-    """OLS R² for scenario-level paired risk difference; descriptive/exploratory only."""
-    baseline = detail.loc[
-        detail["policy"] == "Baseline",
-        [
-            "run_id", "scenario_id", "threat_severity", "initial_risk",
-            "workload", "network_load", "threat_signal", "crypto_pressure",
-        ],
-    ].copy()
-    differences = wide[
-        ["run_id", "scenario_id", "resulting_risk__diff_AO_minus_baseline"]
-    ]
-    df = baseline.merge(
-        differences,
-        on=["run_id", "scenario_id"],
-        validate="one_to_one",
-    ).dropna()
-
-    features = [
-        "threat_severity", "initial_risk", "workload",
-        "network_load", "threat_signal", "crypto_pressure",
-    ]
-    X = df[features].to_numpy(float)
-    X = np.column_stack([np.ones(len(X)), X])
-    y = df["resulting_risk__diff_AO_minus_baseline"].to_numpy(float)
-
-    coefficients, *_ = np.linalg.lstsq(X, y, rcond=None)
-    predictions = X @ coefficients
-    ss_residual = float(np.sum((y - predictions) ** 2))
-    ss_total = float(np.sum((y - y.mean()) ** 2))
-    r_squared = (
-        float(1 - ss_residual / ss_total)
-        if ss_total > 0 else float("nan")
-    )
-
-    table = pd.DataFrame({
-        "Term": ["Intercept"] + features,
-        "Coefficient": coefficients,
-    })
-    return table, r_squared
 
 
 def parse_action_calibration(
@@ -731,78 +439,6 @@ def parse_action_calibration(
         "probabilities or latency unless those are separately observed and modeled."
     )
     return factors, means, note
-
-
-def run_sensitivity_analysis(
-    seed: int,
-    episodes: int,
-    steps: int,
-    weights: Dict[str, float],
-    alpha: float,
-    gamma: float,
-    epsilon: float,
-    n_runs: int,
-    n_per_run: int,
-    calibration_factors: Dict[str, float] | None = None,
-) -> pd.DataFrame:
-    """Retrain and reevaluate each one-factor-at-a-time assumption set."""
-    variants = [
-        ("Reference assumptions", 1.00, 1.00, 1.00),
-        ("Transition rows blended 50% toward uniform", 0.50, 1.00, 1.00),
-        ("Transition rows blended 100% toward uniform", 0.00, 1.00, 1.00),
-        ("Action effectiveness -25%", 1.00, 0.75, 1.00),
-        ("Action effectiveness +25%", 1.00, 1.25, 1.00),
-        ("Network-noise effect -25%", 1.00, 1.00, 0.75),
-        ("Network-noise effect +25%", 1.00, 1.00, 1.25),
-    ]
-    rows = []
-
-    for i, (label, transition_mix, effectiveness, noise_scale) in enumerate(variants):
-        q = train_q_policy(
-            seed + 101_000 + i * 17,
-            episodes,
-            steps,
-            weights,
-            alpha,
-            gamma,
-            epsilon,
-            transition_mix=transition_mix,
-        )
-        _, wide = evaluate(
-            seed + 202_000 + i * 31,
-            n_runs,
-            n_per_run,
-            q,
-            effectiveness,
-            noise_scale,
-            calibration_factors,
-        )
-        run_diff = wide.groupby("run_id")[
-            [
-                "resulting_risk__diff_AO_minus_baseline",
-                "simulated_latency_ms__diff_AO_minus_baseline",
-            ]
-        ].mean()
-
-        mean_risk = run_diff[
-            "resulting_risk__diff_AO_minus_baseline"
-        ].mean()
-        mean_latency = run_diff[
-            "simulated_latency_ms__diff_AO_minus_baseline"
-        ].mean()
-
-        rows.append({
-            "Sensitivity condition": label,
-            "Transition mix": transition_mix,
-            "Action-effect scale": effectiveness,
-            "Network-noise scale": noise_scale,
-            "Mean paired risk difference (AO - baseline)": mean_risk,
-            "Mean paired latency difference ms (AO - baseline)": mean_latency,
-            "Risk direction favors AO?": bool(mean_risk < 0),
-            "Latency direction favors AO?": bool(mean_latency < 0),
-        })
-
-    return pd.DataFrame(rows)
 
 
 def benchmark_real_crypto_switching(
@@ -929,825 +565,144 @@ def benchmark_real_crypto_switching(
     return trace, summary, note
 
 
-def main() -> None:
-    st.title("AO-LACCP: Scientific Paired Evaluation Prototype")
-    st.warning(
-        "Synthetic model only. This app can test reproducibility and conditional "
-        "behavior; it cannot by itself validate real-world banking efficacy or "
-        "justify uncalibrated simulation assumptions."
-    )
 
-    with st.expander("Protocol, policy and limitations", expanded=True):
-        st.markdown("""
-**Design:** Q-learning is trained on synthetic training scenarios and then frozen.
-Evaluation uses independent held-out scenarios. Each held-out scenario is passed
-unchanged to the baseline and AO-LACCP policy.
+import io
+import zipfile
+import platform
+import sys
 
-**Baseline:** fixed thresholds on initial risk and threat signal. This is one
-explicit comparator, not a claim to represent all production SOCs.
+POLICIES = ('Baseline', 'Matched deterministic', 'AO-LACCP')
+STATES = ('Low', 'Medium', 'High')
+METRICS = ('resulting_risk', 'simulated_latency_ms', 'service_impact_proxy', 'action_cost_proxy')
+CONTRASTS = (('AO-LACCP','Matched deterministic'), ('AO-LACCP','Baseline'), ('Matched deterministic','Baseline'))
+DEFAULT_THRESHOLDS = (.72,.82,.58)
 
-**Policy alignment audit:** the Q-learning state/action/reward/transition
-structure reproduces the current illustrative MDP: Low/Medium/High;
-Monitor/Mitigate/Escalate; configured state-only transition rows; matching-action
-rewards +10/+20/+30 and -5 otherwise. The original artifact does NOT connect this
-Q-table to its generated risk/latency/agility outcomes. The mapping from actions
-to outcome effects is an explicitly added bridge assumption, not verified
-original behavior.
+def deterministic_policy(s):
+    return dict(zip(STATES,ACTIONS))[state_of(s)]
 
-**Shared outputs:** both policies use the same synthetic outcome equations.
-The action-effect bridge and scenario generator are not empirically calibrated.
-A separate cryptographic benchmark performs real RSA/ECDSA signing and
-verification and records suite transitions, but does not validate the original
-dashboard or PQC switching.
+def threshold_policy(s, thresholds=DEFAULT_THRESHOLDS):
+    risk, high, medium = thresholds
+    if s.initial_risk >= risk or s.threat_signal >= high:
+        return 'Escalate'
+    return 'Mitigate' if s.threat_signal >= medium else 'Monitor'
 
-**Inference:** scenarios are nested within independent simulation runs. Primary
-statistical summaries use run-level mean differences, confidence intervals,
-effect sizes and Holm correction across the displayed metrics.
+def evaluate(seed, n_runs, n_per_run, q, effectiveness_scale=1., transition_noise_scale=1., calibration_factors=None, thresholds=DEFAULT_THRESHOLDS):
+    rows=[]
+    for run in range(1,n_runs+1):
+        for s in generate_scenarios(seed+run*100_003,run,n_per_run):
+            for policy, action in zip(POLICIES,(threshold_policy(s,thresholds),deterministic_policy(s),q_policy(s,q))):
+                rows.append(dict(asdict(s), state=state_of(s), policy=policy, selected_action=action, **outcome(s,action,effectiveness_scale,transition_noise_scale,calibration_factors)))
+    d=pd.DataFrame(rows); key=['run_id','scenario_id']; g=d.groupby(key)
+    assert len(d)==n_runs*n_per_run*3 and not d.duplicated(key+['policy']).any()
+    assert not d.isna().any().any() and g.size().eq(3).all() and g.policy.nunique().eq(3).all()
+    assert set(d.policy)==set(POLICIES)
+    for c in list(Scenario.__dataclass_fields__)+['state']:
+        assert g[c].nunique().eq(1).all(), c
+    assert np.isfinite(d[list(METRICS)].to_numpy()).all()
+    if not d.groupby(key+['selected_action'])[list(METRICS)].nunique().eq(1).all().all():
+        raise RuntimeError('Shared outcome invariant failed')
+    w=d.pivot(index=key,columns='policy',values=list(METRICS)+['selected_action'])
+    w.columns=[f'{m}__{p}' for m,p in w.columns]
+    return d,w.reset_index()
 
-**Before dissertation use:** pre-specify primary outcomes and reward weights;
-justify/calibrate scenario and action-effect parameters; perform sensitivity
-analyses; and verify the evaluated policy matches the artifact being evaluated.
-""")
+def holm(p):
+    # Keep the prespecified family size, including undefined tests.
+    p=np.asarray(p,float); out=np.full(len(p),np.nan); order=np.argsort(np.where(np.isfinite(p),p,np.inf)); running=0.
+    for rank,i in enumerate(order):
+        if np.isfinite(p[i]):
+            running=max(running,min(1.,(len(p)-rank)*p[i])); out[i]=running
+    return out
 
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        seed = int(st.number_input(
-            "Random seed", min_value=0, max_value=2_000_000_000,
-            value=20261017, step=1,
-        ))
-    with col2:
-        n_runs = int(st.number_input(
-            "Independent test runs", min_value=10, max_value=200,
-            value=40, step=10,
-        ))
-    with col3:
-        n_per_run = int(st.number_input(
-            "Scenarios per run", min_value=25, max_value=2000,
-            value=200, step=25,
-        ))
+def summarize(d,w):
+    run=d.groupby(['run_id','policy'])[list(METRICS)].mean().unstack('policy')
+    rows=[]; diffs=[]; agreements=[]
+    for a,b in CONTRASTS:
+        contrast=f'{a} minus {b}'
+        agreement=w[f'selected_action__{a}']==w[f'selected_action__{b}']
+        agreements.append(dict(contrast=contrast, scenarios=len(w), identical_actions=int(agreement.sum()), agreement_rate=float(agreement.mean())))
+        for m in METRICS:
+            x=(run[m][a]-run[m][b]).to_numpy(float); n=len(x); mean=float(x.mean()); sd=float(x.std(ddof=1)); se=sd/np.sqrt(n); margin=stats.t.ppf(.975,n-1)*se
+            constant=bool(np.all(x==x[0])); t,p,dz=(np.nan,np.nan,np.nan) if constant else (mean/se,2*stats.t.sf(abs(mean/se),n-1),mean/sd)
+            boot=np.random.default_rng(81000+len(rows)).choice(x,(10000,n),replace=True).mean(axis=1); lo,hi=np.quantile(boot,[.025,.975])
+            rows.append(dict(contrast=contrast,metric=m,n_runs=n,df=n-1,mean_difference=mean,sd_difference=sd,ci_low=mean-margin,ci_high=mean+margin,bootstrap_low=lo,bootstrap_high=hi,t=t,p=p,cohen_dz=dz,status='Exact zero differences; test undefined' if constant and mean==0 else 'Constant nonzero differences; test undefined' if constant else 'Paired t test',preferred=a if mean<0 else b if mean>0 else 'Tie'))
+            diffs.extend(dict(run_id=i,contrast=contrast,metric=m,difference=v) for i,v in zip(run.index,x))
+    summary=pd.DataFrame(rows); summary['holm_p']=holm(summary.p)
+    return summary,pd.DataFrame(diffs),pd.DataFrame(agreements)
 
-    st.subheader("Training protocol")
-    col_a, col_b, col_c, col_d = st.columns(4)
-    with col_a:
-        episodes = int(st.number_input(
-            "Training episodes", min_value=100, max_value=10000,
-            value=1500, step=100,
-        ))
-    with col_b:
-        steps = int(st.number_input(
-            "Steps per episode", min_value=5, max_value=100,
-            value=20, step=5,
-        ))
-    with col_c:
-        alpha = float(st.slider(
-            "Learning rate α", 0.01, 1.0, 0.10, 0.01
-        ))
-    with col_d:
-        gamma = float(st.slider(
-            "Discount γ", 0.0, 0.99, 0.80, 0.01
-        ))
+def policy_audit(q,gamma,transition_mix=1.):
+    r=np.array([[reward_for(s,a) for a in ACTIONS] for s in STATES]); p=np.array([ARTIFACT_TRANSITIONS[s] for s in STATES]); p=transition_mix*p+(1-transition_mix)/3
+    v=np.linalg.solve(np.eye(3)-gamma*p,r.max(axis=1)); exact=r+gamma*(p@v)[:,None]
+    return pd.DataFrame(dict(state=STATES,deterministic=ACTIONS,learned=q.idxmax(axis=1).values,exact_optimal=[ACTIONS[i] for i in exact.argmax(axis=1)],max_abs_q_error=np.max(np.abs(q.to_numpy()-exact),axis=1)))
 
-    epsilon = float(st.slider(
-        "Exploration ε during training", 0.01, 1.0, 0.15, 0.01
-    ))
+def run_protocol(seed=20261017,n_runs=40,n_per_run=200,episodes=1500,steps=20,alpha=.1,gamma=.8,epsilon=.15,calibration=None):
+    q=train_q_policy(seed+7_000_001,episodes,steps,alpha,gamma,epsilon)
+    d,w=evaluate(seed+19_000_003,n_runs,n_per_run,q,calibration_factors=calibration)
+    summary,runs,agreement=summarize(d,w)
+    counts=d.groupby(['policy','selected_action']).size().reindex(pd.MultiIndex.from_product([POLICIES,ACTIONS],names=['policy','selected_action']),fill_value=0).rename('count').reset_index(); counts['share']=counts['count']/(n_runs*n_per_run)
+    desc=d.groupby('policy')[list(METRICS)].agg(['mean','std','median','min','max']); desc.columns=['__'.join(c) for c in desc.columns]; desc=desc.reset_index()
+    config=dict(seed=seed,training_seed=seed+7_000_001,test_seed=seed+19_000_003,n_runs=n_runs,n_per_run=n_per_run,episodes=episodes,steps=steps,alpha=alpha,gamma=gamma,epsilon=epsilon,thresholds=DEFAULT_THRESHOLDS,state_weights=[.55,.30,.15],state_boundaries=[.35,.65],state_inputs=['initial_risk','threat_signal','threat_severity'],reward_matrix=[[reward_for(s,a) for a in ACTIONS] for s in STATES],transition_matrix=[ARTIFACT_TRANSITIONS[s].tolist() for s in STATES],calibration=calibration or {},python=platform.python_version(),numpy=np.__version__,pandas=pd.__version__,scipy=__import__('scipy').__version__,source_sha256=hashlib.sha256(open(__file__,'rb').read()).hexdigest(),inference='Conditional on one frozen trained policy; Holm family of 12 planned contrasts/outcomes')
+    return dict(detail=d,paired=w,statistics=summary,run_differences=runs,agreement=agreement,action_counts=counts,descriptive=desc,q_table=q.reset_index(names='state'),policy_audit=policy_audit(q,gamma),config=config)
 
-    st.markdown("**Predeclared reward weights** (must be justified and sensitivity-tested)")
-    w1, w2, w3, w4 = st.columns(4)
-    with w1:
-        risk_weight = float(st.number_input(
-            "Risk weight (reported only)", 0.0, 1.0, 0.55, 0.05
-        ))
-    with w2:
-        latency_weight = float(st.number_input(
-            "Latency weight", 0.0, 1.0, 0.15, 0.05
-        ))
-    with w3:
-        service_weight = float(st.number_input(
-            "Service impact weight", 0.0, 1.0, 0.20, 0.05
-        ))
-    with w4:
-        cost_weight = float(st.number_input(
-            "Action cost weight", 0.0, 1.0, 0.10, 0.05
-        ))
+def sensitivity(config):
+    c=config; seed=c['seed']; q0=train_q_policy(c['training_seed'],c['episodes'],c['steps'],c['alpha'],c['gamma'],c['epsilon']); rows=[]
+    variants=[('Reference',1,1,1,DEFAULT_THRESHOLDS),('Transition mix .5',.5,1,1,DEFAULT_THRESHOLDS),('Uniform transitions',0,1,1,DEFAULT_THRESHOLDS),('Effectiveness -25%',1,.75,1,DEFAULT_THRESHOLDS),('Effectiveness +25%',1,1.25,1,DEFAULT_THRESHOLDS),('Noise -25%',1,1,.75,DEFAULT_THRESHOLDS),('Noise +25%',1,1,1.25,DEFAULT_THRESHOLDS),('Thresholds -0.05',1,1,1,(.67,.77,.53)),('Thresholds +0.05',1,1,1,(.77,.87,.63))]
+    for label,mix,eff,noise,thresholds in variants:
+        q=q0 if mix==1 else train_q_policy(c['training_seed'],c['episodes'],c['steps'],c['alpha'],c['gamma'],c['epsilon'],transition_mix=mix)
+        d,w=evaluate(c['test_seed'],c['n_runs'],c['n_per_run'],q,eff,noise,c['calibration'],thresholds)
+        for a,b in CONTRASTS:
+            row=dict(condition=label,contrast=f'{a} minus {b}',transition_mix=mix,effectiveness=eff,noise=noise,thresholds=str(thresholds))
+            for m in METRICS: row[m]=float((w[f'{m}__{a}'].astype(float)-w[f'{m}__{b}'].astype(float)).mean())
+            rows.append(row)
+    return pd.DataFrame(rows)
 
-    weights = {
-        "risk": risk_weight,
-        "latency": latency_weight,
-        "service": service_weight,
-        "cost": cost_weight,
-    }
-    if sum(weights.values()) <= 0:
-        st.error("At least one reward weight must be positive.")
-        return
+def bundle(result):
+    buf=io.BytesIO()
+    with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
+        hashes={}
+        for name,value in result.items():
+            filename=name+('.csv' if isinstance(value,pd.DataFrame) else '.json'); data=(value.to_csv(index=False) if isinstance(value,pd.DataFrame) else json.dumps(value,indent=2,sort_keys=True)).encode(); z.writestr(filename,data); hashes[filename]=hashlib.sha256(data).hexdigest()
+        z.writestr('manifest.json',json.dumps(hashes,indent=2))
+    return buf.getvalue()
 
-    st.caption(
-        f"Reward weights sum to {sum(weights.values()):.2f}. The artifact-aligned "
-        "Q learner uses the fixed +10/+20/+30/-5 reward table; these weights are "
-        "retained for sensitivity-report context only."
-    )
-
-    st.subheader("Optional empirical action-effect calibration")
-    st.write(
-        "Upload a CSV with columns `action,observed_mitigation_fraction`, where "
-        "action is Monitor/Mitigate/Escalate (or monitor/rate_limit/isolate) and "
-        "the fraction is an observed, documented mitigation proportion from "
-        "comparable experiments. Do not label invented values as empirical."
-    )
-    calibration_upload = st.file_uploader(
-        "Empirical action-effect calibration CSV (optional)",
-        type=["csv"],
-        key="action_calibration_csv",
-    )
-    calibration_factors = {}
-
-    if calibration_upload is not None:
+def main():
+    st.title('AO-LACCP — Experiment 2: matched policy evaluation')
+    st.warning('Synthetic evaluation only. Thresholds, state weights, rewards, transitions and outcome effects are illustrative assumptions, not validated banking parameters. No superiority is presumed.')
+    st.markdown('**Primary contrast:** AO-LACCP versus matched deterministic policy. Both use the same state score and boundaries. The original baseline is retained as a secondary reference, not a validated industry standard. Its thresholds are inherited assumptions; lower and higher alternatives are stress-tested, not calibrated. The deterministic mapping is specified by increasing response intensity and matches the reward-maximizing actions; it is not fitted to test results.')
+    st.markdown('**Structural limitation:** transitions are action-independent. The Bellman future-value term is identical for all actions in a state; maximizing immediate reward is therefore optimal in this declared model. A frozen greedy Q-table is itself deterministic. Training uses simulated state transitions, not held-out scenario records.')
+    seed=int(st.number_input('Seed',0,2000000000,20261017)); n=int(st.number_input('Runs',10,200,40)); k=int(st.number_input('Scenarios per run',25,2000,200)); ep=int(st.number_input('Episodes',100,10000,1500)); steps=int(st.number_input('Steps',5,100,20)); alpha=st.slider('Alpha',.01,1.,.1); gamma=st.slider('Gamma',0.,.99,.8); epsilon=st.slider('Epsilon',.01,1.,.15)
+    upload=st.file_uploader('Optional documented action-effect calibration CSV',type=['csv']); calibration={}; valid=True
+    if upload is not None:
         try:
-            (
-                calibration_factors,
-                calibration_table,
-                calibration_note,
-            ) = parse_action_calibration(calibration_upload)
-            st.dataframe(
-                calibration_table.round(5),
-                use_container_width=True,
-                hide_index=True,
-            )
-            st.caption(calibration_note)
-        except Exception as exc:
-            st.error(f"Calibration file was not applied: {exc}")
-            calibration_factors = {}
+            calibration,table,note=parse_action_calibration(upload); st.dataframe(table); st.caption(note)
+        except Exception as e: st.error(str(e)); valid=False
+    if st.button('Run three-policy evaluation',disabled=not valid):
+        with st.spinner('Training and evaluating matched scenarios'):
+            st.session_state['matched_v2_result']=run_protocol(seed,n,k,ep,steps,alpha,gamma,epsilon,calibration)
+    if 'matched_v2_result' not in st.session_state: return
+    result=st.session_state['matched_v2_result']; c=result['config']; d=result['detail']; st.caption('All results below refer to the last executed configuration, not unsubmitted widget changes.')
+    st.json(c)
+    st.success(f"Pairing checks passed: {len(d):,} policy observations; {c['n_runs']} independent runs conditional on one frozen Q-table.")
+    for name in ['q_table','policy_audit','agreement','descriptive','statistics','action_counts','run_differences']:
+        st.subheader(name.replace('_',' ').title()); st.dataframe(result[name],use_container_width=True)
+    st.caption('Negative differences favor the first named policy for all four outcomes. Undefined tests are not evidence of statistical equivalence. Exact action agreement is a direct behavioral finding for these scenarios.')
+    for m in METRICS:
+        fig,ax=plt.subplots(figsize=(8,3)); per=d.groupby(['run_id','policy'])[m].mean().unstack(); compatible_boxplot(ax,[per[p] for p in POLICIES],list(POLICIES),showmeans=True); ax.set_ylabel(m); fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+        sub=result['statistics'].query('metric == @m'); fig,ax=plt.subplots(figsize=(8,3)); y=np.arange(len(sub)); ax.errorbar(sub.mean_difference,y,xerr=np.maximum(0,np.array([sub.mean_difference-sub.ci_low,sub.ci_high-sub.mean_difference])),fmt='o',capsize=4); ax.set_yticks(y); ax.set_yticklabels(sub.contrast); ax.axvline(0,ls='--'); ax.set_xlabel(m+' (95% run-level t CI)'); fig.tight_layout(); st.pyplot(fig); plt.close(fig)
+    if st.button('Run matched sensitivity analysis (9 conditions)'):
+        with st.spinner('Running sensitivity with identical test seeds and sample sizes'):
+            result['sensitivity']=sensitivity(c)
+    if 'sensitivity' in result: st.dataframe(result['sensitivity'])
+    st.download_button('Download complete reproducibility ZIP',bundle(result),'ao_laccp_revised_results.zip','application/zip')
+    for name in ['detail','statistics','paired']:
+        st.download_button('Download '+name+' CSV',result[name].to_csv(index=False),name+'.csv','text/csv')
+    with st.expander('Supplementary cryptographic benchmark (not part of policy inference)'):
+        if st.button('Execute RSA/ECDSA benchmark'):
+            trace,summary,note=benchmark_real_crypto_switching(c['seed']+404001); st.session_state['matched_crypto']=(trace,summary,note)
+        if 'matched_crypto' in st.session_state:
+            trace,summary,note=st.session_state['matched_crypto']; st.caption(note); st.dataframe(summary); st.download_button('Download crypto trace',trace.to_csv(index=False),'crypto_trace.csv')
 
-    if st.button(
-        "Train policy and run held-out paired evaluation",
-        type="primary",
-        use_container_width=True,
-    ):
-        with st.spinner(
-            "Training Q-learning, freezing the policy, and evaluating "
-            "on held-out scenarios..."
-        ):
-            q = train_q_policy(
-                seed + 7_000_001,
-                episodes,
-                steps,
-                weights,
-                alpha,
-                gamma,
-                epsilon,
-            )
-            detail, wide = evaluate(
-                seed + 19_000_003,
-                n_runs,
-                n_per_run,
-                q,
-                calibration_factors=calibration_factors,
-            )
-            summary, run_means = summarize_runs(wide)
-
-            config = {
-                "seed": seed,
-                "independent_test_runs": n_runs,
-                "scenarios_per_run": n_per_run,
-                "training_episodes": episodes,
-                "steps_per_episode": steps,
-                "alpha": alpha,
-                "gamma": gamma,
-                "epsilon": epsilon,
-                "reward_weights": weights,
-                "baseline": "fixed-threshold policy",
-                "AO-LACCP policy": (
-                    "state/action/reward/transition structure aligned "
-                    "to current original artifact MDP"
-                ),
-                "policy_outcome_bridge": (
-                    "new, assumed mapping from original actions to "
-                    "common outcome equations"
-                ),
-                "mdp_transition_model": (
-                    "original artifact configured state-only transition "
-                    "rows; not calibrated"
-                ),
-                "sensitivity_analysis": (
-                    "separate retraining and reevaluation across variants"
-                ),
-                "empirical_action_calibration_factors": calibration_factors,
-                "calibration_note": (
-                    "No action-effect calibration applied unless a valid "
-                    "empirical CSV was uploaded"
-                ),
-            }
-
-            st.session_state["eval_detail"] = detail
-            st.session_state["eval_wide"] = wide
-            st.session_state["eval_summary"] = summary
-            st.session_state["eval_runs"] = run_means
-            st.session_state["eval_q"] = q
-            st.session_state["eval_config"] = config
-
-    if "eval_summary" not in st.session_state:
-        st.info("Set the protocol values, then run the held-out paired evaluation.")
-        return
-
-    detail = st.session_state["eval_detail"]
-    wide = st.session_state["eval_wide"]
-    summary = st.session_state["eval_summary"]
-    run_means = st.session_state["eval_runs"]
-    q = st.session_state["eval_q"]
-    config = st.session_state["eval_config"]
-
-    st.subheader("Learned Q-table — frozen before test evaluation")
-    st.dataframe(q.round(4), use_container_width=True)
-    st.subheader("Primary statistical summary")
-    st.dataframe(
-        summary.round(5),
-        use_container_width=True,
-        hide_index=True,
-    )
-    st.caption(
-        "Negative AO-minus-baseline differences favor AO-LACCP only for "
-        "metrics where lower is better. Action codes are categorical and "
-        "are excluded from hypothesis tests."
-    )
-
-    # Table 4.9A: descriptive statistics for synthetic cyber-risk outcomes.
-    st.subheader("Table 4.9A — Cyber Risk Descriptive Statistics")
-    risk_policy_order = [
-        "Baseline",
-        "AO-LACCP artifact-aligned Q-learning",
-    ]
-    risk_static_rows = []
-
-    for policy_name in risk_policy_order:
-        values = pd.to_numeric(
-            detail.loc[detail["policy"] == policy_name, "resulting_risk"],
-            errors="coerce",
-        ).dropna()
-
-        if values.empty:
-            risk_static_rows.append({
-                "Policy": policy_name,
-                "Scenario observations (n)": 0,
-                "Mean risk": np.nan,
-                "SD": np.nan,
-                "Median": np.nan,
-                "Minimum": np.nan,
-                "Maximum": np.nan,
-            })
-        else:
-            risk_static_rows.append({
-                "Policy": policy_name,
-                "Scenario observations (n)": int(values.size),
-                "Mean risk": float(values.mean()),
-                "SD": (
-                    float(values.std(ddof=1))
-                    if values.size > 1 else np.nan
-                ),
-                "Median": float(values.median()),
-                "Minimum": float(values.min()),
-                "Maximum": float(values.max()),
-            })
-
-    risk_static_table = pd.DataFrame(risk_static_rows)
-    st.dataframe(
-        risk_static_table.round(5),
-        use_container_width=True,
-        hide_index=True,
-    )
-    st.caption(
-        "Descriptive statistics use held-out synthetic scenario records. "
-        "Scenarios are nested within independent runs and must not be treated "
-        "as independent replicates for significance testing."
-    )
-
-    # Table 4.9B: inferential comparison using run-level paired differences.
-    st.subheader("Table 4.9B — Cyber Risk Paired Comparison")
-    risk_pair = summary.loc[
-        summary["Metric"].eq("Risk (lower is better)")
-    ].copy()
-    paired_columns = [
-        "Metric",
-        "Independent runs (N)",
-        "Mean run-level paired difference (AO - baseline)",
-        "95% t CI low",
-        "95% t CI high",
-        "95% run-bootstrap CI low",
-        "95% run-bootstrap CI high",
-        "Run-level Cohen dz",
-        "Paired run-level t statistic",
-        "Raw p-value",
-        "Holm-adjusted p-value",
-    ]
-    paired_columns = [
-        column for column in paired_columns if column in risk_pair.columns
-    ]
-
-    if risk_pair.empty:
-        st.warning(
-            "Cyber-risk paired comparison is unavailable. Rerun the evaluation "
-            "and check the evaluation log."
-        )
-    else:
-        st.dataframe(
-            risk_pair[paired_columns].round(6),
-            use_container_width=True,
-            hide_index=True,
-        )
-        st.caption(
-            "The paired difference is AO-LACCP minus baseline. A negative "
-            "difference favors AO-LACCP for cyber risk. Confidence intervals "
-            "and tests use independent run-level paired means; p-values use "
-            "Holm's correction across reported outcomes."
-        )
-
-    st.subheader("Mean outcomes with 95% confidence intervals")
-    means = []
-    metrics_to_plot = [
-        ("resulting_risk", "Risk"),
-        ("simulated_latency_ms", "Simulated latency"),
-        ("service_impact_proxy", "Service impact"),
-        ("action_cost_proxy", "Action cost"),
-    ]
-
-    for metric, label in metrics_to_plot:
-        for policy, display_name in [
-            ("Baseline", "Baseline"),
-            (
-                "AO-LACCP artifact-aligned Q-learning",
-                "AO-LACCP artifact-aligned Q-learning",
-            ),
-        ]:
-            per_run = (
-                detail.loc[detail.policy == policy]
-                .groupby("run_id")[metric]
-                .mean()
-                .to_numpy(float)
-            )
-            n_run = len(per_run)
-            mean_value = float(per_run.mean())
-            se = float(stats.sem(per_run)) if n_run > 1 else np.nan
-            critical = (
-                float(stats.t.ppf(0.975, n_run - 1))
-                if n_run > 1 else np.nan
-            )
-            means.append({
-                "Metric": label,
-                "Policy": display_name,
-                "Mean": mean_value,
-                "CI_low": (
-                    mean_value - critical * se
-                    if n_run > 1 else np.nan
-                ),
-                "CI_high": (
-                    mean_value + critical * se
-                    if n_run > 1 else np.nan
-                ),
-            })
-
-    mean_df = pd.DataFrame(means)
-    fig, ax = plt.subplots(figsize=(10, 4.5))
-    metric_labels = list(mean_df.Metric.drop_duplicates())
-    x = np.arange(len(metric_labels))
-    width = 0.36
-
-    for j, policy in enumerate([
-        "Baseline",
-        "AO-LACCP artifact-aligned Q-learning",
-    ]):
-        subset = (
-            mean_df[mean_df.Policy == policy]
-            .set_index("Metric")
-            .loc[metric_labels]
-        )
-        yerr = np.vstack([
-            subset.Mean.to_numpy() - subset.CI_low.to_numpy(),
-            subset.CI_high.to_numpy() - subset.Mean.to_numpy(),
-        ])
-        ax.bar(
-            x + (j - 0.5) * width,
-            subset.Mean,
-            width,
-            yerr=yerr,
-            capsize=4,
-            label=policy,
-        )
-
-    ax.set_xticks(x)
-    ax.set_xticklabels(metric_labels, rotation=10)
-    ax.set_ylabel("Mean (95% CI across independent runs)")
-    ax.set_title("Descriptive policy outcomes with run-level 95% confidence intervals")
-    ax.legend()
-    ax.grid(axis="y", alpha=0.25)
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-
-    st.subheader("Run-level paired differences with 95% confidence intervals")
-    diff_metrics = [
-        ("resulting_risk", "Risk (lower is better)", "Risk"),
-        (
-            "simulated_latency_ms",
-            "Simulated latency (ms; lower is better)",
-            "Simulated latency",
-        ),
-        (
-            "service_impact_proxy",
-            "Service-impact proxy (lower is better)",
-            "Service impact",
-        ),
-        (
-            "action_cost_proxy",
-            "Action-cost proxy (lower is better)",
-            "Action cost",
-        ),
-    ]
-
-    fig, ax = plt.subplots(figsize=(10, 5))
-    y_positions = np.arange(len(diff_metrics))
-
-    for y, (metric, summary_label, _) in zip(y_positions, diff_metrics):
-        matches = summary.loc[summary["Metric"].eq(summary_label)]
-        if matches.empty:
-            st.warning(
-                f"Cannot plot paired differences for '{metric}': "
-                f"summary row '{summary_label}' was not found."
-            )
-            continue
-
-        row = matches.iloc[0]
-        mean_difference = float(
-            row["Mean run-level paired difference (AO - baseline)"]
-        )
-        low = float(row["95% t CI low"])
-        high = float(row["95% t CI high"])
-
-        if np.isfinite(mean_difference) and np.isfinite(low) and np.isfinite(high):
-            ax.errorbar(
-                mean_difference,
-                y,
-                xerr=[[
-                    max(0.0, mean_difference - low)
-                ], [
-                    max(0.0, high - mean_difference)
-                ]],
-                fmt="o",
-                capsize=4,
-            )
-        else:
-            ax.plot(mean_difference, y, "o")
-            ax.annotate(
-                "CI unavailable",
-                (mean_difference, y),
-                xytext=(5, 5),
-                textcoords="offset points",
-                fontsize=8,
-            )
-
-    ax.axvline(0, linestyle="--", linewidth=1)
-    ax.set_yticks(y_positions)
-    ax.set_yticklabels([item[2] for item in diff_metrics])
-    ax.set_xlabel("AO-LACCP minus baseline (run-level mean difference)")
-    ax.set_title("Paired effects and 95% t confidence intervals")
-    ax.grid(axis="x", alpha=0.25)
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-
-    st.subheader("Paired outcome distributions")
-    selected = st.selectbox(
-        "Select metric",
-        [
-            "resulting_risk",
-            "simulated_latency_ms",
-            "service_impact_proxy",
-            "action_cost_proxy",
-        ],
-    )
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-
-    baseline_values = detail.loc[
-        detail["policy"] == "Baseline", selected
-    ].dropna()
-    ao_values = detail.loc[
-        detail["policy"] == "AO-LACCP artifact-aligned Q-learning",
-        selected,
-    ].dropna()
-
-    compatible_boxplot(
-        ax,
-        [baseline_values, ao_values],
-        ["Baseline", "AO-LACCP artifact-aligned Q-learning"],
-        showmeans=True,
-    )
-    ax.set_ylabel(selected)
-    ax.set_title("Held-out scenario outcome distributions")
-    ax.grid(axis="y", alpha=0.25)
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-
-    st.subheader("Hypothesis-testing comparison graphs")
-    st.caption(
-        "Only quantitative modeled outcomes are plotted here. Cryptographic "
-        "suite switching is measured separately by executing RSA/ECDSA "
-        "operations; it is not inferred from action codes."
-    )
-    chart_specs = [
-        ("resulting_risk", "Cyber risk comparison", "Risk score (lower is better)"),
-        (
-            "simulated_latency_ms",
-            "Response latency comparison",
-            "Simulated latency (ms; lower is better)",
-        ),
-    ]
-
-    for metric, title, ylabel in chart_specs:
-        plot_df = (
-            detail.groupby(["run_id", "policy"])[metric]
-            .mean()
-            .reset_index()
-        )
-        fig, ax = plt.subplots(figsize=(8, 4))
-        data = [
-            plot_df.loc[plot_df.policy == policy, metric].to_numpy(float)
-            for policy in [
-                "Baseline",
-                "AO-LACCP artifact-aligned Q-learning",
-            ]
-        ]
-
-        compatible_boxplot(
-            ax,
-            data,
-            ["Baseline", "AO-LACCP artifact-aligned Q-learning"],
-            showmeans=True,
-        )
-        ax.set_title(title + " (independent run means)")
-        ax.set_ylabel(ylabel)
-        ax.grid(axis="y", alpha=0.25)
-        fig.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
-
-    st.subheader("Policy action selection counts (descriptive only)")
-    action_counts = (
-        detail.groupby(["policy", "selected_action"])
-        .size()
-        .rename("Scenario count")
-        .reset_index()
-    )
-    action_counts["Share within policy"] = (
-        action_counts["Scenario count"]
-        / action_counts.groupby("policy")["Scenario count"].transform("sum")
-    )
-    st.dataframe(action_counts, use_container_width=True, hide_index=True)
-
-    st.subheader("Repeated-measures ANOVA results")
-    st.write(
-        "Because both policies receive the same scenarios, an independent-groups "
-        "one-way ANOVA would ignore pairing. For two policies, the repeated-measures "
-        "ANOVA test is equivalent to the paired t-test on independent run-level "
-        "means (F = t²)."
-    )
-    anova_table = paired_repeated_measures_anova(detail)
-    st.dataframe(
-        anova_table.round(5),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    st.subheader("Exploratory regression analysis (R²)")
-    st.write(
-        "This OLS model describes how scenario inputs relate to the paired "
-        "AO-minus-baseline cyber-risk difference. R² is descriptive, not proof "
-        "of causality or model validity; coefficients and fit depend on the "
-        "assumed synthetic outcome model."
-    )
-    regression_table, regression_r2 = exploratory_risk_regression(detail, wide)
-    reg_col1, reg_col2 = st.columns([1, 2])
-    with reg_col1:
-        st.metric(
-            "Exploratory R²",
-            f"{regression_r2:.4f}" if np.isfinite(regression_r2) else "Unavailable",
-        )
-    with reg_col2:
-        st.dataframe(
-            regression_table.round(6),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-    st.subheader("Markov decision process (MDP)")
-    st.markdown(
-        "The tabular Q-learning policy uses a **state-dependent, action-independent "
-        "synthetic transition model**: next-state probabilities depend on the "
-        "current Low/Medium/High state, not on the selected action. These "
-        "probabilities are assumptions for demonstration and must be justified "
-        "or calibrated before dissertation claims. Crypto pressure is modelled "
-        "as an external condition, not as cryptographic posture."
-    )
-    transition_table = mdp_transition_table(transition_mix=1.0)
-    st.dataframe(
-        transition_table.round(3),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    st.subheader("Optimal policy derived from the learned Q-table")
-    optimal = q.copy()
-    optimal["Optimal action"] = [
-        str(q.loc[index].idxmax()) for index in q.index
-    ]
-    optimal["Best estimated Q-value"] = [
-        float(q.loc[index].max()) for index in q.index
-    ]
-    st.dataframe(optimal.round(4), use_container_width=True)
-    st.caption(
-        "The optimal action is optimal only relative to this declared synthetic "
-        "MDP, reward function, and training setup. It is not established as "
-        "globally optimal for real financial systems."
-    )
-
-    st.subheader("Policy-to-artifact alignment audit")
-    st.markdown(
-        "The current original framework code uses three states (Low/Medium/High), "
-        "three actions (Monitor/Mitigate/Escalate), transition rows Low=[0.70, "
-        "0.25, 0.05], Medium=[0.30, 0.50, 0.20], High=[0.10, 0.40, 0.50], and "
-        "rewards +10/+20/+30 for the matching state/action, otherwise -5. The "
-        "evaluation reproduces that MDP structure. These transitions are sourced "
-        "from code, not empirically calibrated. The original artifact does not "
-        "connect these actions to separately generated risk/latency/agility "
-        "values. This app adds an explicit action-to-outcome bridge; therefore, "
-        "the outcome comparison is not a direct validation of the original "
-        "dashboard's metric generation. Without comparable observed mitigation "
-        "data, action-effect values remain assumptions."
-    )
-    st.dataframe(
-        mdp_transition_table(1.0),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    st.subheader("Genuine sensitivity analysis: retrain and rerun")
-    st.caption(
-        "Each row retrains the Q policy and reruns the paired held-out evaluation "
-        "under a different transition or outcome-model assumption. These are "
-        "stress tests, not empirical calibration."
-    )
-
-    if st.button(
-        "Run sensitivity analysis (7 complete reruns)",
-        use_container_width=True,
-    ):
-        with st.spinner(
-            "Retraining and reevaluating all sensitivity conditions..."
-        ):
-            sensitivity = run_sensitivity_analysis(
-                seed + 303_001,
-                episodes,
-                steps,
-                weights,
-                alpha,
-                gamma,
-                epsilon,
-                min(n_runs, 20),
-                min(n_per_run, 150),
-                calibration_factors,
-            )
-            st.session_state["eval_sensitivity"] = sensitivity
-
-    if "eval_sensitivity" in st.session_state:
-        sensitivity = st.session_state["eval_sensitivity"]
-        st.dataframe(
-            sensitivity.round(5),
-            use_container_width=True,
-            hide_index=True,
-        )
-        fig, ax = plt.subplots(figsize=(10, 4.5))
-        ax.bar(
-            sensitivity["Sensitivity condition"],
-            sensitivity["Mean paired risk difference (AO - baseline)"],
-        )
-        ax.axhline(0, linestyle="--", linewidth=1)
-        ax.set_ylabel("Mean paired risk difference (AO - baseline)")
-        ax.set_title("Sensitivity of risk comparison to assumed parameters")
-        ax.tick_params(axis="x", labelrotation=25)
-        ax.grid(axis="y", alpha=0.25)
-        fig.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
-        st.download_button(
-            "Download sensitivity analysis CSV",
-            sensitivity.to_csv(index=False).encode(),
-            "ao_laccp_sensitivity_analysis.csv",
-            "text/csv",
-        )
-
-    st.subheader("Real cryptographic operation and switching benchmark (RSA/ECDSA/Hybrid)")
-    st.warning(
-        "This separate test performs actual cryptographic signing/verification "
-        "and measures suite transitions in a generated event sequence. The "
-        "original AO-LACCP dashboard currently exposes a static crypto-model "
-        "selector and does not implement or log dynamic switching. This benchmark "
-        "therefore measures a test harness, not original-artifact behavior; PQC "
-        "is not included."
-    )
-
-    if st.button(
-        "Run real cryptographic switching benchmark",
-        use_container_width=True,
-    ):
-        with st.spinner(
-            "Executing RSA/ECDSA/Hybrid signing and verification operations..."
-        ):
-            crypto_trace, crypto_summary, crypto_note = (
-                benchmark_real_crypto_switching(seed + 404_001, 30)
-            )
-            st.session_state["crypto_trace"] = crypto_trace
-            st.session_state["crypto_summary"] = crypto_summary
-            st.session_state["crypto_note"] = crypto_note
-
-    if "crypto_summary" in st.session_state:
-        st.dataframe(
-            st.session_state["crypto_summary"].round(5),
-            use_container_width=True,
-            hide_index=True,
-        )
-        st.caption(st.session_state["crypto_note"])
-        crypto_trace = st.session_state["crypto_trace"]
-        st.dataframe(
-            crypto_trace.round(5),
-            use_container_width=True,
-            hide_index=True,
-        )
-        fig, ax = plt.subplots(figsize=(9, 3.5))
-        ax.step(
-            crypto_trace["event_id"],
-            crypto_trace["suite_changed_from_previous_event"].astype(int),
-            where="mid",
-        )
-        ax.set_yticks([0, 1], labels=["No switch", "Switch"])
-        ax.set_xlabel("Event number")
-        ax.set_title(
-            "Observed cryptographic suite changes in the benchmark trace"
-        )
-        ax.grid(axis="x", alpha=0.25)
-        fig.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
-        st.download_button(
-            "Download cryptographic operation trace CSV",
-            crypto_trace.to_csv(index=False).encode(),
-            "ao_laccp_crypto_switch_trace.csv",
-            "text/csv",
-        )
-
-    st.subheader("Independent run-level results (not a sensitivity analysis)")
-    st.dataframe(
-        run_means.round(5),
-        use_container_width=True,
-        hide_index=True,
-    )
-    st.warning(
-        "This run-to-run table measures variability, not parameter sensitivity. "
-        "A true sensitivity analysis must rerun the complete evaluation under "
-        "predeclared alternative transition probabilities, action-effectiveness "
-        "values, scenario distributions, and reward weights."
-    )
-
-    st.subheader("Reproducibility record")
-    config_json = json.dumps(config, indent=2, sort_keys=True)
-    st.code(config_json, language="json")
-    st.write(
-        "Configuration SHA-256:",
-        hashlib.sha256(config_json.encode("utf-8")).hexdigest(),
-    )
-    st.download_button(
-        "Download detailed scenario results CSV",
-        detail.to_csv(index=False).encode(),
-        "ao_laccp_validation_detailed.csv",
-        "text/csv",
-    )
-    st.download_button(
-        "Download paired outcomes CSV",
-        wide.to_csv(index=False).encode(),
-        "ao_laccp_validation_paired.csv",
-        "text/csv",
-    )
-    st.download_button(
-        "Download statistical summary CSV",
-        summary.to_csv(index=False).encode(),
-        "ao_laccp_validation_statistics.csv",
-        "text/csv",
-    )
-    st.warning(
-        "The MDP logic is aligned to the current original code, but its outputs "
-        "are not directly linked to the original dashboard metrics. The "
-        "action-effect bridge remains assumed; sensitivity results test "
-        "robustness to assumptions but do not calibrate them. The crypto "
-        "benchmark executes RSA/ECDSA/Hybrid operations in a separate harness; "
-        "it does not establish original-artifact switching or PQC agility."
-    )
-
-
-# Run when imported by dashboard.py or launched directly by Streamlit.
-main()
+if __name__ == '__main__' and '--verify' in sys.argv:
+    result=run_protocol(); print(result['policy_audit'].to_string(index=False)); print(result['agreement'].to_string(index=False)); print(result['statistics'][['contrast','metric','mean_difference','status']].to_string(index=False)); open('/mnt/data/ao_laccp_revised_results.zip','wb').write(bundle(result))
+elif st is not None:
+    if __name__ == '__main__': st.set_page_config(page_title='AO-LACCP Experiment 2',layout='wide')
+    main()
