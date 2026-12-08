@@ -94,6 +94,486 @@ ACTION_MATCH = {
         "isolate": 0.70, "crypto_harden": 0.10,
     },
     "data_exfiltration": {
+        "monitor": 0.05, "rate_limit": 0.50,
+        "isolate": 0.92, "crypto_harden": 0.15,
+    },
+    "mitm": {
+        "monitor": 0.08, "rate_limit": 0.25,
+        "isolate": 0.78, "crypto_harden": 0.86,
+    },
+    "zero_day": {
+        "monitor": 0.08, "rate_limit": 0.25,
+        "isolate": 0.80, "crypto_harden": 0.72,
+    },
+}
+
+# Illustrative transition matrix from the original artifact.
+ARTIFACT_TRANSITIONS = {
+    "Low": np.array([0.70, 0.25, 0.05]),
+    "Medium": np.array([0.30, 0.50, 0.20]),
+    "High": np.array([0.10, 0.40, 0.50]),
+}
+ARTIFACT_REWARDS = {
+    ("Low", "Monitor"): 10.0,
+    ("Medium", "Mitigate"): 20.0,
+    ("High", "Escalate"): 30.0,
+}
+BASE_REWARD_FALLBACK = -5.0
+
+
+@dataclass(frozen=True)
+class Scenario:
+    run_id: int
+    scenario_id: int
+    threat_type: str
+    threat_severity: float
+    initial_risk: float
+    workload: float
+    network_load: float
+    network_noise: float
+    threat_signal: float
+    crypto_pressure: float
+    service_capacity: float
+
+
+def clip01(x: float) -> float:
+    return float(np.clip(x, 0.0, 1.0))
+
+
+def generate_scenarios(seed: int, run_id: int, n: int) -> List[Scenario]:
+    rng = np.random.default_rng(seed)
+    out = []
+    ranges = {
+        "benign": (0.02, 0.22),
+        "brute_force": (0.45, 0.95),
+        "phishing": (0.35, 0.88),
+        "data_exfiltration": (0.55, 0.98),
+        "mitm": (0.48, 0.96),
+        "zero_day": (0.60, 1.00),
+    }
+
+    for i in range(n):
+        threat = str(rng.choice(THREAT_TYPES, p=THREAT_PROBS))
+        lo, hi = ranges[threat]
+        severity = float(rng.uniform(lo, hi))
+        initial = clip01(
+            0.45 * severity + 0.25 * rng.beta(2.0, 2.2) + 0.15
+        )
+        out.append(
+            Scenario(
+                run_id=run_id,
+                scenario_id=i,
+                threat_type=threat,
+                threat_severity=severity,
+                initial_risk=initial,
+                workload=float(rng.uniform(0.20, 1.0)),
+                network_load=float(rng.uniform(0.15, 1.0)),
+                network_noise=float(rng.normal(0, 1)),
+                threat_signal=clip01(
+                    0.72 * severity + rng.normal(0, 0.12)
+                ),
+                crypto_pressure=clip01(
+                    (0.75 if threat in ("mitm", "zero_day") else 0.25)
+                    + rng.normal(0, 0.15)
+                ),
+                service_capacity=float(rng.uniform(0.75, 1.0)),
+            )
+        )
+    return out
+
+
+def state_of(s: Scenario) -> str:
+    """Map scenario features to the artifact's Low/Medium/High risk states."""
+    risk_proxy = clip01(
+        0.55 * s.initial_risk
+        + 0.30 * s.threat_signal
+        + 0.15 * s.threat_severity
+    )
+    if risk_proxy < 0.35:
+        return "Low"
+    if risk_proxy < 0.65:
+        return "Medium"
+    return "High"
+
+
+def baseline_policy(s: Scenario) -> str:
+    """Explicit fixed-threshold baseline, not a claim about all production SOCs."""
+    if s.initial_risk >= 0.72 or s.threat_signal >= 0.82:
+        return "Escalate"
+    if s.threat_signal >= 0.58:
+        return "Mitigate"
+    return "Monitor"
+
+
+def outcome(
+    s: Scenario,
+    action_name: str,
+    effectiveness_scale: float = 1.0,
+    transition_noise_scale: float = 1.0,
+    calibration_factors: Dict[str, float] | None = None,
+) -> Dict[str, float]:
+    """Shared synthetic outcome equations; effects are assumptions, not calibrated efficacy."""
+    action = ACTION_MAP.get(action_name, action_name)
+    persistence = PERSISTENCE[s.threat_type]
+    calibration_factors = calibration_factors or {}
+    factor = float(calibration_factors.get(action, 1.0))
+
+    mitigation = np.clip(
+        ACTION_MITIGATION[action]
+        * ACTION_MATCH[s.threat_type][action]
+        * effectiveness_scale
+        * factor,
+        0,
+        0.95,
+    )
+
+    disturbance = (
+        0.035 * s.network_noise * transition_noise_scale
+        + 0.045 * max(0.0, s.network_load - 0.70)
+        + 0.035 * s.workload
+    )
+    residual = s.threat_severity * persistence * (1.0 - mitigation)
+    risk = clip01(0.48 * s.initial_risk + 0.44 * residual + disturbance)
+
+    base_latency = (
+        35.0
+        + 85.0 * s.network_load
+        + 42.0 * s.workload
+        + 18.0 * (1.0 / max(s.service_capacity, 0.50) - 1.0)
+        + 2.5 * s.network_noise
+    )
+    latency = max(
+        1.0,
+        base_latency
+        + ACTION_LATENCY_MS[action]
+        + 18.0 * ACTION_COST[action],
+    )
+    service_impact = clip01(
+        0.10 * s.workload
+        + 0.42 * ACTION_COST[action]
+        + 0.10 * max(0.0, s.network_load - s.service_capacity)
+    )
+
+    return {
+        "resulting_risk": risk,
+        "simulated_latency_ms": latency,
+        "service_impact_proxy": service_impact,
+        "action_cost_proxy": ACTION_COST[action],
+        "selected_action_code": float(ACTIONS.index(action_name)),
+        "residual_threat_proxy": residual,
+    }
+
+
+def reward_for(state: str, action: str, reward_scale: float = 1.0) -> float:
+    """Original illustrative reward table, optionally scaled for sensitivity tests."""
+    return float(
+        ARTIFACT_REWARDS.get((state, action), BASE_REWARD_FALLBACK)
+        * reward_scale
+    )
+
+
+def mdp_transition(
+    state: str,
+    rng: np.random.Generator,
+    transition_mix: float = 1.0,
+) -> str:
+    """State-dependent, action-independent transition model.
+
+    transition_mix=1 uses the configured rows exactly. Lower values blend
+    transition rows toward a uniform distribution for sensitivity analysis.
+    This is a model assumption, not empirical calibration.
+    """
+    probabilities = ARTIFACT_TRANSITIONS[state].astype(float)
+    uniform = np.ones(3) / 3.0
+    mix = float(np.clip(transition_mix, 0.0, 1.0))
+    probabilities = mix * probabilities + (1.0 - mix) * uniform
+    probabilities = probabilities / probabilities.sum()
+    return str(
+        rng.choice(["Low", "Medium", "High"], p=probabilities)
+    )
+
+
+def representative_scenario(state: str, seed: int) -> Scenario:
+    rng = np.random.default_rng(seed)
+    risk = {"Low": 0.20, "Medium": 0.50, "High": 0.82}[state]
+    threat = {
+        "Low": "benign",
+        "Medium": "brute_force",
+        "High": "zero_day",
+    }[state]
+    severity = {
+        "benign": 0.12,
+        "brute_force": 0.70,
+        "zero_day": 0.88,
+    }[threat]
+    return Scenario(
+        0, 0, threat, severity, risk,
+        float(rng.uniform(0.3, 0.8)),
+        float(rng.uniform(0.2, 0.8)),
+        0.0, clip01(risk), 0.30, 0.90,
+    )
+
+
+def train_q_policy(
+    seed: int,
+    episodes: int,
+    steps_per_episode: int,
+    alpha: float,
+    gamma: float,
+    epsilon: float,
+    transition_mix: float = 1.0,
+    reward_scale: float = 1.0,
+) -> pd.DataFrame:
+    """Train the artifact-aligned state/action/reward/transition Q-learning policy."""
+    rng = np.random.default_rng(seed)
+    states = ["Low", "Medium", "High"]
+    q = np.zeros((3, 3), dtype=float)
+
+    for _ in range(episodes):
+        state = str(rng.choice(states))
+        for _ in range(steps_per_episode):
+            if rng.random() < epsilon:
+                action = str(rng.choice(ACTIONS))
+            else:
+                values = q[states.index(state)]
+                best = np.flatnonzero(np.isclose(values, values.max()))
+                action = ACTIONS[int(rng.choice(best))]
+
+            reward = reward_for(state, action, reward_scale)
+            next_state = mdp_transition(state, rng, transition_mix)
+            old_value = float(q[states.index(state), ACTIONS.index(action)])
+            q[states.index(state), ACTIONS.index(action)] = old_value + alpha * (
+                reward + gamma * float(q[states.index(next_state)].max()) - old_value
+            )
+            state = next_state
+
+    return pd.DataFrame(q, index=states, columns=ACTIONS)
+
+
+def mdp_transition_table(transition_mix: float = 1.0) -> pd.DataFrame:
+    rows = []
+    for state, probabilities in ARTIFACT_TRANSITIONS.items():
+        uniform = np.ones(3) / 3.0
+        p = transition_mix * probabilities + (1.0 - transition_mix) * uniform
+        p = p / p.sum()
+        for next_state, probability in zip(
+            ["Low", "Medium", "High"], p
+        ):
+            rows.append({
+                "Current state": state,
+                "Next state": next_state,
+                "Transition probability": float(probability),
+                "Source": (
+                    "Original artifact configured row"
+                    if transition_mix == 1.0
+                    else "Sensitivity perturbation"
+                ),
+            })
+    return pd.DataFrame(rows)
+
+
+def q_policy(s: Scenario, q: pd.DataFrame) -> str:
+    return str(q.loc[state_of(s)].idxmax())
+
+
+def parse_action_calibration(
+    uploaded_file,
+) -> Tuple[Dict[str, float], pd.DataFrame, str]:
+    """Derive action-effect multipliers from comparable observed mitigation data.
+
+    Required CSV columns:
+    action, observed_mitigation_fraction
+    Actions: Monitor/Mitigate/Escalate or monitor/rate_limit/isolate.
+    Values must be between 0 and 1.
+    """
+    df = pd.read_csv(uploaded_file)
+    required = {"action", "observed_mitigation_fraction"}
+    if not required.issubset(df.columns):
+        raise ValueError(
+            "Calibration CSV must contain columns: "
+            "action, observed_mitigation_fraction"
+        )
+
+    df = df.copy()
+    df["observed_mitigation_fraction"] = pd.to_numeric(
+        df["observed_mitigation_fraction"], errors="coerce"
+    )
+    values = df["observed_mitigation_fraction"]
+    if values.isna().any() or not values.between(0, 1).all():
+        raise ValueError(
+            "observed_mitigation_fraction must be numeric and between 0 and 1"
+        )
+
+    mapping = {
+        "monitor": "monitor",
+        "mitigate": "rate_limit",
+        "rate_limit": "rate_limit",
+        "escalate": "isolate",
+        "isolate": "isolate",
+    }
+    df["action_normalized"] = (
+        df["action"].astype(str).str.strip().str.lower().map(mapping)
+    )
+    if df["action_normalized"].isna().any():
+        raise ValueError(
+            "Action values must be Monitor/Mitigate/Escalate "
+            "or monitor/rate_limit/isolate"
+        )
+
+    means = (
+        df.groupby("action_normalized")["observed_mitigation_fraction"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+    )
+    factors = {}
+    for _, row in means.iterrows():
+        action = row["action_normalized"]
+        factors[action] = float(
+            row["mean"] / max(ACTION_MITIGATION[action], 1e-9)
+        )
+
+    note = (
+        "Calibration multipliers were derived from uploaded observed mitigation "
+        "fractions. Use only observations measured under comparable conditions "
+        "with a documented outcome definition. This does not calibrate transition "
+        "probabilities or latency unless those are separately observed and modeled."
+    )
+    return factors, means, note
+
+
+def benchmark_real_crypto_switching(
+    seed: int,
+    n_events: int = 30,
+) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
+    """Execute RSA/ECDSA operations and record suite-selection transitions.
+
+    This suite selector is a test policy, not the original dashboard's behavior.
+    PQC is excluded unless a validated PQC backend is integrated.
+    """
+    if not CRYPTO_BACKEND_AVAILABLE:
+        return (
+            pd.DataFrame(),
+            pd.DataFrame(),
+            "The Python cryptography package is unavailable; no operations were run.",
+        )
+
+    rng = np.random.default_rng(seed)
+    events = []
+    for i in range(n_events):
+        pressure = float(rng.random())
+        threat = str(
+            rng.choice(["benign", "brute_force", "mitm", "zero_day"])
+        )
+        if threat in ("mitm", "zero_day") or pressure >= 0.70:
+            suite = "Hybrid (RSA+ECDSA)"
+        elif pressure >= 0.35:
+            suite = "ECDSA"
+        else:
+            suite = "RSA"
+
+        events.append({
+            "event_id": i + 1,
+            "threat_type": threat,
+            "crypto_pressure": pressure,
+            "selected_suite": suite,
+        })
+
+    rsa_key = rsa.generate_private_key(
+        public_exponent=65537, key_size=2048
+    )
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    payload = b"AO-LACCP crypto-switch benchmark payload"
+    rows = []
+    previous = None
+
+    for event in events:
+        suite = event["selected_suite"]
+        switched = previous is not None and suite != previous
+        start_time = time.perf_counter()
+        success = True
+
+        try:
+            if suite in ("RSA", "Hybrid (RSA+ECDSA)"):
+                signature_rsa = rsa_key.sign(
+                    payload,
+                    padding.PSS(
+                        mgf=padding.MGF1(hashes.SHA256()),
+                        salt_length=padding.PSS.MAX_LENGTH,
+                    ),
+                    hashes.SHA256(),
+                )
+                rsa_key.public_key().verify(
+                    signature_rsa,
+                    payload,
+                    padding.PSS(
+                        mgf=padding.MGF1(hashes.SHA256()),
+                        salt_length=padding.PSS.MAX_LENGTH,
+                    ),
+                    hashes.SHA256(),
+                )
+
+            if suite in ("ECDSA", "Hybrid (RSA+ECDSA)"):
+                signature_ec = ec_key.sign(
+                    payload, ec.ECDSA(hashes.SHA256())
+                )
+                ec_key.public_key().verify(
+                    signature_ec, payload, ec.ECDSA(hashes.SHA256())
+                )
+        except Exception:
+            success = False
+
+        elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+        rows.append({
+            **event,
+            "suite_changed_from_previous_event": bool(switched),
+            "operation_success": bool(success),
+            "sign_verify_elapsed_ms": elapsed_ms,
+            "operations_performed": (
+                2 if suite != "Hybrid (RSA+ECDSA)" else 4
+            ),
+        })
+        previous = suite
+
+    trace = pd.DataFrame(rows)
+    switches = int(trace["suite_changed_from_previous_event"].sum())
+    success_rate = (
+        float(trace["operation_success"].mean())
+        if len(trace) else float("nan")
+    )
+    summary = pd.DataFrame([{
+        "Events": len(trace),
+        "Suite transitions observed": switches,
+        "Transition rate (excluding first event)": (
+            switches / max(1, len(trace) - 1)
+        ),
+        "Successful sign/verify events": int(
+            trace["operation_success"].sum()
+        ),
+        "Operation success rate": success_rate,
+        "Mean sign/verify elapsed ms": float(
+            trace["sign_verify_elapsed_ms"].mean()
+        ),
+        "PQC tested": False,
+    }])
+
+    note = (
+        "This executes real RSA-2048 and ECDSA P-256 signing/verification and "
+        "counts suite-selection changes. It is a separate benchmark harness, "
+        "not evidence that the original AO-LACCP dashboard performs these "
+        "switches. PQC is not tested; do not claim PQC agility from these results."
+    )
+    return trace, summary, note
+
+
+
+import io
+import zipfile
+import platform
+import sys
+
+POLICIES = ('Baseline', 'Matched deterministic', 'AO-LACCP')
+STATES = ('Low', 'Medium', 'High')
+METRICS = ('resulting_risk', 'simulated_latency_ms', 'service_impact_proxy', 'action_cost_proxy')
 CONTRASTS = (('AO-LACCP','Matched deterministic'), ('AO-LACCP','Baseline'), ('Matched deterministic','Baseline'))
 DEFAULT_THRESHOLDS = (.72,.82,.58)
 
@@ -212,7 +692,12 @@ def main():
         with st.spinner('Running sensitivity with identical test seeds and sample sizes'):
             result['sensitivity']=sensitivity(c)
     if 'sensitivity' in result: st.dataframe(result['sensitivity'])
-    st.download_button('Download complete reproducibility ZIP',bundle(result),'ao_laccp_revised_results.zip','application/zip')
+    st.download_button(
+        label="Download complete reproducibility ZIP",
+        data=bundle(result),
+        file_name="ao_laccp_revised_results.zip",
+        mime="application/zip",
+    )
     for name in ['detail','statistics','paired']:
         st.download_button('Download '+name+' CSV',result[name].to_csv(index=False),name+'.csv','text/csv')
     with st.expander('Supplementary cryptographic benchmark (not part of policy inference)'):
@@ -222,3 +707,7 @@ def main():
             trace,summary,note=st.session_state['matched_crypto']; st.caption(note); st.dataframe(summary); st.download_button('Download crypto trace',trace.to_csv(index=False),'crypto_trace.csv')
 
 if __name__ == '__main__' and '--verify' in sys.argv:
+    result=run_protocol(); print(result['policy_audit'].to_string(index=False)); print(result['agreement'].to_string(index=False)); print(result['statistics'][['contrast','metric','mean_difference','status']].to_string(index=False)); open('ao_laccp_verified_results.zip','wb').write(bundle(result))
+elif st is not None:
+    if __name__ == '__main__': st.set_page_config(page_title='AO-LACCP Experiment 2',layout='wide')
+    main()
