@@ -717,8 +717,143 @@ def historical_demo(case):
     return d
 
 
+# ============================================================
+# Operational advisory layer: never changes experimental data.
+# ============================================================
+ADVISORY_CONTROLS = {
+    'benign': ('Routine monitoring', 'Access reviews', 'Vulnerability management'),
+    'brute_force': ('Phishing-resistant MFA', 'Authentication rate limiting', 'IAM and authentication log review'),
+    'phishing': ('Email filtering and sandboxing', 'Phishing-resistant MFA', 'Review suspicious sessions'),
+    'data_exfiltration': ('Data loss prevention (DLP)', 'Review outbound transfers', 'Restrict unauthorized sensitive-data access'),
+    'mitm': ('TLS certificate validation', 'Mutual TLS where appropriate', 'Network detection and response'),
+    'zero_day': ('EDR behavioral detection', 'Threat hunting', 'Network segmentation'),
+}
+EXTRA_CONTROLS = {
+    'Ransomware': ('EDR and XDR', 'Immutable backup verification', 'Segmentation and containment review'),
+    'DDoS': ('DDoS protection', 'Traffic filtering', 'Capacity and failover review'),
+    'Insider threat': ('UEBA', 'Privileged access management', 'DLP and access review'),
+    'API attacks': ('API gateway', 'Authorization testing', 'Rate limiting and WAF'),
+    'Supply chain attacks': ('SBOM review', 'Dependency scanning', 'Software integrity verification'),
+    'Cloud misconfiguration': ('CSPM / CNAPP', 'IAM review', 'Configuration remediation'),
+    'Payment fraud': ('Transaction monitoring', 'Behavioral analytics', 'Step-up authentication'),
+}
+
+
+def advisory_record(s, q, context, budget, delay=0.0):
+    """Read-only decision support for one synthetic incident."""
+    contributions = [.55*s.initial_risk, .30*s.threat_signal, .15*s.threat_severity]
+    state = state_of(s)
+    actions = [threshold_policy(s), deterministic_policy(s), q_policy(s,q)]
+    rows = []
+    for policy, action in zip(POLICIES, actions):
+        y = outcome(s, action)
+        y['simulated_latency_ms'] += delay
+        rows.append(dict(policy=policy, action=action, **y))
+    return dict(context=context, inputs=asdict(s), score=clip01(sum(contributions)),
+                contributions=contributions, state=state, action=actions[-1],
+                priority={'Low':'P3','Medium':'P2','High':'P1'}[state],
+                budget_ms=budget, shared_delay_ms=delay, policies=rows,
+                q_values={a:float(q.loc[state,a]) for a in ACTIONS},
+                controls=list(ADVISORY_CONTROLS[s.threat_type]),
+                status='Advisory only; no controls executed')
+
+
+def advisory_dashboard(case, governance, crypto, compliance):
+    st.sidebar.markdown('---')
+    st.sidebar.header('Cyber risk intelligence')
+    environment = st.sidebar.selectbox('Financial environment', ['Digital banking','FinTech','Mobile money','Payment gateway','ATM network'], key='adv_env')
+    threat = st.sidebar.selectbox('Modeled threat', list(ADVISORY_CONTROLS), format_func=lambda x:x.replace('_',' ').title(), key='adv_threat')
+    extra = st.sidebar.selectbox('Additional advisory threat (not simulated)', ['None']+list(EXTRA_CONTROLS), key='adv_extra')
+    risk = st.sidebar.slider('Initial risk',0.,1.,.78,.01,key='adv_risk')
+    signal = st.sidebar.slider('Threat signal',0.,1.,.85,.01,key='adv_signal')
+    severity = st.sidebar.slider('Threat severity',0.,1.,.90,.01,key='adv_severity')
+    workload = st.sidebar.slider('System workload',0.,1.,.60,.01,key='adv_work')
+    load = st.sidebar.slider('Network load',0.,1.,.55,.01,key='adv_load')
+    capacity = st.sidebar.slider('Service capacity',.50,1.,.90,.01,key='adv_cap')
+    noise = st.sidebar.slider('Network noise (synthetic)',-3.,3.,0.,.1,key='adv_noise')
+    budget = st.sidebar.number_input('Illustrative latency budget (ms)',min_value=1.,value=100.,key='adv_budget')
+    criticality = st.sidebar.selectbox('Asset criticality (context)', ['Standard','Important','Critical'],key='adv_asset')
+    s = Scenario(0,0,threat,severity,risk,workload,load,noise,signal,.25,capacity)
+    if case in (SCENARIOS[2],SCENARIOS[4]):
+        s=replace(s,initial_risk=clip01(risk+.08),threat_signal=clip01(signal+.08))
+    delay=50. if case in (SCENARIOS[1],SCENARIOS[4]) else 0.
+    # Separate training instance, same fixed reference configuration as evaluation.
+    q=st.cache_data(show_spinner=False)(train_q_policy)(20261017+7_000_001,1500,20,.1,.8,.15)
+    context=dict(environment=environment,case=case,asset_criticality=criticality,governance=governance,crypto=crypto,compliance=compliance,additional_advisory_threat=extra)
+    a=advisory_record(s,q,context,budget,delay)
+    st.sidebar.markdown('---')
+    st.sidebar.metric('Composite risk',f"{a['score']:.3f}")
+    getattr(st.sidebar,{'High':'error','Medium':'warning','Low':'success'}[a['state']])(a['state']+' risk | '+a['priority'])
+    st.sidebar.write('Learned action:',a['action'])
+    st.sidebar.caption('Advisory controls (not deployed)')
+    for control in a['controls']: st.sidebar.write('• '+control)
+    st.caption('Interactive incident demonstration — independent of the batch evaluation. All recommendations are illustrative and require professional review.')
+    tabs=st.tabs(['Executive overview','Threat intelligence','Risk assessment','AI decision engine','Explainability','Zero Trust','SOC operations','Cryptography','Governance','Cyber resilience','Audit report'])
+    with tabs[0]:
+        cols=st.columns(4)
+        for col,label,value in zip(cols,['Composite risk','Risk state','Learned action','SOC priority'],[f"{a['score']:.3f}",a['state'],a['action'],a['priority']]): col.metric(label,value)
+        st.progress(a['score'])
+        st.subheader('Recommended cybersecurity measures')
+        for control in a['controls']: st.write('• '+control)
+        st.dataframe(pd.DataFrame(a['policies'])[['policy','action']+list(METRICS)],use_container_width=True)
+        if a['policies'][-1]['simulated_latency_ms']>budget: st.warning('Modeled AO-LACCP latency exceeds the illustrative budget. Review service impact before authorizing action.')
+        else: st.info('Modeled AO-LACCP latency is within the illustrative budget.')
+    with tabs[1]:
+        st.write('Modeled threat:',threat.replace('_',' ').title())
+        st.write('Financial context:',environment)
+        for control in a['controls']: st.write('• '+control)
+        if extra!='None':
+            st.warning(extra+' is advisory only; it does not enter the simulation.')
+            for control in EXTRA_CONTROLS[extra]: st.write('• '+control)
+    with tabs[2]:
+        st.latex(r'S=\operatorname{clip}(0.55R+0.30T+0.15V,0,1)')
+        st.write('Effective inputs after shared scenario adjustments:',asdict(s))
+        st.table(pd.DataFrame({'State':['Low','Medium','High'],'Score interval':['[0, 0.35)','[0.35, 0.65)','[0.65, 1]']}))
+        st.bar_chart(pd.DataFrame({'Contribution':a['contributions']},index=['Initial risk','Threat signal','Threat severity']))
+        st.caption('Asset criticality is context only and does not change the existing risk equation.')
+    with tabs[3]:
+        st.subheader('Frozen Q-table'); st.dataframe(q)
+        st.subheader('Analytical policy audit'); st.dataframe(policy_audit(q,.8))
+        st.subheader('Policy decisions'); st.dataframe(pd.DataFrame(a['policies']))
+        st.info('Action-independent transitions imply that the immediate reward-maximizing action is analytically optimal. Learning is not assumed superior.')
+    with tabs[4]:
+        st.write(f"Score {a['score']:.4f} maps to {a['state']} risk. The learned policy selects {a['action']} using the largest Q-value in that state (first maximum on ties).")
+        st.bar_chart(pd.DataFrame({'Q-value':a['q_values']}))
+        st.write('Learned and matched deterministic decisions agree:',a['policies'][1]['action']==a['action'])
+        st.caption('Exact rule and Q-value trace, not a separate AI explanation model. Latency budget is advisory and does not change the learned policy.')
+    with tabs[5]:
+        st.subheader('Zero Trust advisory — NIST SP 800-207')
+        st.table(pd.DataFrame([('Identity','Review authentication and active sessions'),('Least privilege','Review access permissions'),('Device posture','Verify endpoint security'),('Microsegmentation','Review access paths and lateral movement'),('Continuous verification','Reassess identity and device signals'),('Data protection','Review encryption and DLP')],columns=['Domain','Recommendation']))
+        if a['state']=='High': st.warning('Prioritize access restriction and containment review with an authorized analyst.')
+    with tabs[6]:
+        st.metric('Proposed incident priority',a['priority'])
+        st.write('Suggested owner:',{'Low':'SOC Tier 1','Medium':'SOC Tier 2','High':'Incident response lead / SOC Tier 2'}[a['state']])
+        st.write('Suggested technologies: SIEM, SOAR, EDR/XDR, NDR, threat intelligence and DLP as appropriate.')
+        st.write('Workflow: Detect → Analyze → Prioritize → Authorize → Contain → Recover → Document')
+        st.warning('Priority is an illustrative mapping, not an actual incident ticket. No SOC integration or automated response is executed.')
+    with tabs[7]:
+        st.write('Selected cryptographic context:',crypto)
+        st.table(pd.DataFrame([('Data at rest','Review approved AES encryption and key management'),('Data in transit','Review TLS 1.3 and certificate validation'),('Service authentication','Consider mutual TLS'),('Key compromise','Review revocation and rotation'),('PQC readiness','Inventory dependencies; assess ML-KEM and ML-DSA migration'),('Latency','Benchmark approved alternatives before deployment')],columns=['Condition','Advisory measure']))
+        st.caption('No cryptographic switching or agility measurement is performed by this advisory layer.')
+    with tabs[8]:
+        st.write('Selected frameworks:',', '.join(governance) or 'None')
+        st.write('Self-selected compliance context:',compliance)
+        st.table(pd.DataFrame([('NIST CSF 2.0','ID.RA-05 / ID.RA-06: risk assessment and response'),('NIST CSF 2.0','RS.MA-03 / RS.MA-04: prioritization and escalation'),('ISO 27001','Review information security controls'),('PCI DSS','Review applicable payment-card controls'),('GDPR','Review applicable personal-data obligations'),('SOX','Review applicable financial reporting controls')],columns=['Reference','Review area']))
+        st.caption('Conceptual references only; no compliance certification or control effectiveness assessment.')
+    with tabs[9]:
+        st.write('Recommended resilience actions: verify backups, review recovery procedures, assess service dependencies, validate failover readiness and document recovery decisions.')
+        if criticality=='Critical': st.warning('Review business continuity and service owner authorization before disruptive containment.')
+        st.write('Modeled service impact proxy:',a['policies'][-1]['service_impact_proxy'])
+        st.caption('No actual recovery time or operational resilience is measured.')
+    with tabs[10]:
+        st.json(a)
+        st.download_button('Download incident advisory JSON',json.dumps(a,indent=2,default=str),'incident_advisory.json','application/json',key='adv_json')
+        st.download_button('Download incident policy comparison CSV',pd.DataFrame(a['policies']).to_csv(index=False),'incident_comparison.csv','text/csv',key='adv_csv')
+        st.caption('Snapshot export, not a persistent or tamper-proof audit log.')
+
+
 def main():
-    st.title('AO-LACCP: Adaptive Cyber Resilience — Matched Evaluation')
+    st.title('AO-LACCP | Cyber Risk Intelligence & Decision Support')
     st.warning('Synthetic model only. No predetermined policy advantage. Action effects and thresholds are assumptions, not empirically calibrated banking parameters.')
     case=st.sidebar.selectbox('Case Study / Threat Scenario',SCENARIOS,key='fc1_case')
     governance=st.sidebar.multiselect('Governance frameworks (context only)',['ISO 27001','GDPR','PCI DSS','NIST CSF','SOX'],default=['ISO 27001','NIST CSF'],key='fc1_gov')
@@ -726,6 +861,8 @@ def main():
     compliance=st.sidebar.selectbox('Compliance level (context only)',['Low','Medium','High','Very High'],key='fc1_compliance')
     st.caption('Governance, crypto and compliance selections are labels, not enforced controls. Compliance drift has no validated numerical effect. Cryptographic agility is not measured.')
     st.write('Selected context:',case,crypto,compliance,', '.join(governance))
+    advisory_dashboard(case, governance, crypto, compliance)
+    st.header('Supplementary matched computational evaluation')
     st.markdown('Primary contrast: AO-LACCP versus matched deterministic. Original threshold baseline is secondary. Action-independent transitions imply the reward-maximizing deterministic policy is analytically optimal in this model.')
     if st.button('Run matched evaluation',key='fc1_run'):
         with st.spinner('Evaluating shared scenarios'):
