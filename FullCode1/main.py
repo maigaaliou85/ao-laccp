@@ -837,7 +837,7 @@ def advisory_dashboard(case, governance, crypto, compliance):
         st.caption('No cryptographic switching or agility measurement is performed by this advisory layer.')
     with tabs[8]:
         st.write('Selected frameworks:',', '.join(governance) or 'None')
-        st.write('Self-selected compliance context:',compliance)
+        st.write('Selected target compliance assurance:',compliance)
         st.table(pd.DataFrame([('NIST CSF 2.0','ID.RA-05 / ID.RA-06: risk assessment and response'),('NIST CSF 2.0','RS.MA-03 / RS.MA-04: prioritization and escalation'),('ISO 27001','Review information security controls'),('PCI DSS','Review applicable payment-card controls'),('GDPR','Review applicable personal-data obligations'),('SOX','Review applicable financial reporting controls')],columns=['Reference','Review area']))
         st.caption('Conceptual references only; no compliance certification or control effectiveness assessment.')
     with tabs[9]:
@@ -852,15 +852,66 @@ def advisory_dashboard(case, governance, crypto, compliance):
         st.caption('Snapshot export, not a persistent or tamper-proof audit log.')
 
 
+# Advisory context presets: independent of the scientific simulation engine.
+GOVERNANCE_OPTIONS = ['ISO 27001', 'GDPR', 'PCI DSS', 'NIST CSF', 'SOX']
+CRYPTO_OPTIONS = ['RSA', 'ECC', 'PQC', 'Hybrid', 'Retain approved existing model']
+COMPLIANCE_OPTIONS = ['Low', 'Medium', 'High', 'Very High']
+
+
+def scenario_context(case):
+    """Return illustrative scenario-specific recommendations, not compliance findings."""
+    profiles = {
+        SCENARIOS[0]: (['ISO 27001', 'NIST CSF'], 'ECC', 'High',
+            'Maintain routine risk management and approved cryptographic configurations.',
+            'Review TLS 1.3, approved elliptic-curve configurations and key lifecycle controls.'),
+        SCENARIOS[1]: (['ISO 27001', 'NIST CSF', 'PCI DSS'], 'ECC', 'High',
+            'Review service availability and payment security where applicable; benchmark before changing cryptography.',
+            'Benchmark approved ECC and existing configurations; preserve security strength and certificate validation.'),
+        SCENARIOS[2]: (['ISO 27001', 'NIST CSF', 'GDPR'], 'Hybrid', 'Very High',
+            'Prioritize incident response, sensitive-data protection and applicable privacy obligations.',
+            'Review TLS, key revocation and rotation; assess approved classical/PQC hybrid migration where appropriate.'),
+        SCENARIOS[3]: (['ISO 27001', 'NIST CSF', 'PCI DSS', 'GDPR', 'SOX'], 'Retain approved existing model', 'Very High',
+            'Review applicable obligations and evidence gaps; do not infer actual compliance from a scenario label.',
+            'Inventory keys and certificates, review approved parameters and migration needs; retain approved algorithms unless evidence justifies change.'),
+        SCENARIOS[4]: (['ISO 27001', 'NIST CSF', 'PCI DSS', 'GDPR', 'SOX'], 'Hybrid', 'Very High',
+            'Coordinate incident response, service continuity and applicable regulatory review across simultaneous disturbances.',
+            'Review key compromise, TLS and approved hybrid migration options; benchmark latency before deployment.'),
+    }
+    governance, crypto, compliance, rationale, controls = profiles[case]
+    return dict(governance=list(governance), crypto=crypto, compliance=compliance,
+                rationale=rationale, controls=controls)
+
+
 def main():
     st.title('AO-LACCP | Cyber Risk Intelligence & Decision Support')
     st.warning('Synthetic model only. No predetermined policy advantage. Action effects and thresholds are assumptions, not empirically calibrated banking parameters.')
     case=st.sidebar.selectbox('Case Study / Threat Scenario',SCENARIOS,key='fc1_case')
-    governance=st.sidebar.multiselect('Governance frameworks (context only)',['ISO 27001','GDPR','PCI DSS','NIST CSF','SOX'],default=['ISO 27001','NIST CSF'],key='fc1_gov')
-    crypto=st.sidebar.selectbox('Cryptographic model (context only)',['RSA','ECC','PQC','Hybrid'],key='fc1_crypto')
-    compliance=st.sidebar.selectbox('Compliance level (context only)',['Low','Medium','High','Very High'],key='fc1_compliance')
-    st.caption('Governance, crypto and compliance selections are labels, not enforced controls. Compliance drift has no validated numerical effect. Cryptographic agility is not measured.')
-    st.write('Selected context:',case,crypto,compliance,', '.join(governance))
+    recommended = scenario_context(case)
+    automatic = st.sidebar.checkbox('Automatically select recommended context', value=True, key='fc1_auto_context')
+    # Update widget state BEFORE creating widgets. Preserve manual edits on ordinary reruns.
+    if (st.session_state.get('fc1_context_case') != case
+            or st.session_state.get('fc1_context_auto') != automatic
+            or automatic):
+        st.session_state['fc1_gov'] = list(recommended['governance'])
+        st.session_state['fc1_crypto'] = recommended['crypto']
+        st.session_state['fc1_compliance'] = recommended['compliance']
+    st.session_state['fc1_context_case'] = case
+    st.session_state['fc1_context_auto'] = automatic
+    governance = st.sidebar.multiselect('Governance frameworks (advisory)', GOVERNANCE_OPTIONS, key='fc1_gov', disabled=automatic)
+    crypto = st.sidebar.selectbox('Cryptographic model (advisory)', CRYPTO_OPTIONS, key='fc1_crypto', disabled=automatic)
+    compliance = st.sidebar.selectbox('Target compliance assurance level', COMPLIANCE_OPTIONS, key='fc1_compliance', disabled=automatic)
+    st.sidebar.caption('Turn off automatic selection to customize the context. Changing the case loads its recommended defaults.')
+    st.subheader('Selected context')
+    st.table(pd.DataFrame([
+        ('Case study / threat scenario', case),
+        ('Governance frameworks', ', '.join(governance) or 'None'),
+        ('Cryptographic model', crypto),
+        ('Target compliance assurance', compliance),
+        ('Selection mode', 'Automatic recommendation' if automatic else 'Manual override'),
+    ], columns=['Context', 'Selected value']))
+    st.info('Scenario rationale: ' + recommended['rationale'])
+    st.write('Recommended cryptographic controls:', recommended['controls'])
+    st.caption('Recommendations are illustrative and subject to applicability, asset requirements and professional review. Target assurance is not measured compliance. Cryptographic selections do not switch algorithms or alter experimental outcomes. Compliance drift has no validated numerical effect.')
     advisory_dashboard(case, governance, crypto, compliance)
     st.header('Supplementary matched computational evaluation')
     st.markdown('Primary contrast: AO-LACCP versus matched deterministic. Original threshold baseline is secondary. Action-independent transitions imply the reward-maximizing deterministic policy is analytically optimal in this model.')
