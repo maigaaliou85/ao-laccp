@@ -754,8 +754,26 @@ def advisory_record(s, q, context, budget, delay=0.0):
                 priority={'Low':'P3','Medium':'P2','High':'P1'}[state],
                 budget_ms=budget, shared_delay_ms=delay, policies=rows,
                 q_values={a:float(q.loc[state,a]) for a in ACTIONS},
-                controls=list(ADVISORY_CONTROLS[s.threat_type]),
+                controls=list(ADVISORY_CONTROLS[s.threat_type])+list(PRIORITY_CONTROLS[state]),
                 status='Advisory only; no controls executed')
+
+
+# Illustrative incident presets only; never used by the batch evaluation.
+def incident_preset(case):
+    return dict(zip(('adv_risk', 'adv_signal', 'adv_severity'), {
+        SCENARIOS[0]: (.20, .15, .25),
+        SCENARIOS[1]: (.40, .35, .45),
+        SCENARIOS[2]: (.75, .85, .90),
+        SCENARIOS[3]: (.50, .40, .60),
+        SCENARIOS[4]: (.90, .95, .95),
+    }[case]))
+
+
+PRIORITY_CONTROLS = {
+    'Low': ('Routine SIEM monitoring', 'Routine vulnerability and access review'),
+    'Medium': ('SOC analyst investigation', 'Enhanced EDR monitoring and targeted mitigation review'),
+    'High': ('Urgent incident escalation', 'Authorized containment and isolation assessment', 'Forensic and service-continuity review'),
+}
 
 
 def advisory_dashboard(case, governance, crypto, compliance):
@@ -764,9 +782,19 @@ def advisory_dashboard(case, governance, crypto, compliance):
     environment = st.sidebar.selectbox('Financial environment', ['Digital banking','FinTech','Mobile money','Payment gateway','ATM network'], key='adv_env')
     threat = st.sidebar.selectbox('Modeled threat', list(ADVISORY_CONTROLS), format_func=lambda x:x.replace('_',' ').title(), key='adv_threat')
     extra = st.sidebar.selectbox('Additional advisory threat (not simulated)', ['None']+list(EXTRA_CONTROLS), key='adv_extra')
-    risk = st.sidebar.slider('Initial risk',0.,1.,.78,.01,key='adv_risk')
-    signal = st.sidebar.slider('Threat signal',0.,1.,.85,.01,key='adv_signal')
-    severity = st.sidebar.slider('Threat severity',0.,1.,.90,.01,key='adv_severity')
+    auto_risk = st.sidebar.checkbox('Load illustrative risk inputs automatically', value=True, key='adv_auto_risk')
+    preset = incident_preset(case)
+    if (st.session_state.get('adv_preset_case') != case
+            or st.session_state.get('adv_preset_auto') != auto_risk
+            or auto_risk):
+        for key, value in preset.items():
+            st.session_state[key] = value
+    st.session_state['adv_preset_case'] = case
+    st.session_state['adv_preset_auto'] = auto_risk
+    risk = st.sidebar.slider('Initial risk',0.,1.,step=.01,key='adv_risk',disabled=auto_risk)
+    signal = st.sidebar.slider('Threat signal',0.,1.,step=.01,key='adv_signal',disabled=auto_risk)
+    severity = st.sidebar.slider('Threat severity',0.,1.,step=.01,key='adv_severity',disabled=auto_risk)
+    st.sidebar.caption('Illustrative case presets, not calibrated measurements. Turn off automatic inputs to edit. Case changes reload presets; risk and priority are calculated from effective inputs.')
     workload = st.sidebar.slider('System workload',0.,1.,.60,.01,key='adv_work')
     load = st.sidebar.slider('Network load',0.,1.,.55,.01,key='adv_load')
     capacity = st.sidebar.slider('Service capacity',.50,1.,.90,.01,key='adv_cap')
@@ -779,10 +807,11 @@ def advisory_dashboard(case, governance, crypto, compliance):
     delay=50. if case in (SCENARIOS[1],SCENARIOS[4]) else 0.
     # Separate training instance, same fixed reference configuration as evaluation.
     q=st.cache_data(show_spinner=False)(train_q_policy)(20261017+7_000_001,1500,20,.1,.8,.15)
-    context=dict(environment=environment,case=case,asset_criticality=criticality,governance=governance,crypto=crypto,compliance=compliance,additional_advisory_threat=extra)
+    context=dict(environment=environment,case=case,asset_criticality=criticality,governance=governance,crypto=crypto,compliance=compliance,additional_advisory_threat=extra,risk_input_mode='Automatic illustrative preset' if auto_risk else 'Manual override')
     a=advisory_record(s,q,context,budget,delay)
     st.sidebar.markdown('---')
     st.sidebar.metric('Composite risk',f"{a['score']:.3f}")
+    st.sidebar.caption('Adversarial and combined cases add 0.08 to risk and signal, clipped to 1.0. Compliance drift and latency do not directly enter the risk equation.')
     getattr(st.sidebar,{'High':'error','Medium':'warning','Low':'success'}[a['state']])(a['state']+' risk | '+a['priority'])
     st.sidebar.write('Learned action:',a['action'])
     st.sidebar.caption('Advisory controls (not deployed)')
