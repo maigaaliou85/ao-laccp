@@ -114,6 +114,7 @@ def run_module(folder_name):
 # ==============================
 if st.session_state.module_choice == "None":
     show_title_page()
+
 else:
     if st.session_state.module_choice.startswith("Full Code 1"):
         run_module("FullCode1")
@@ -121,5 +122,6 @@ else:
         run_module("FullCode2")
     elif st.session_state.module_choice.startswith("Full Code 3"):
         run_module("FullCode3")
-   elif st.session_state.module_choice.startswith("Case Study Scenario"):
-       run_module("CaseStudyScenario")
+    elif st.session_state.module_choice.startswith("Case Study Scenario"):
+        run_module("CaseStudyScenario")
+
