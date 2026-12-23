@@ -78,7 +78,7 @@ module_options = [
     "None",
     "Full Code 1: AO-LACCP Full Framework",
     "Full Code 2: AO-LACCP Multi-Agent",
-    "Full Code 3: AO-LACCP Baseline" ,
+    "Full Code 3: AO-LACCP Baseline",
     "Case Study Scenario: Threat Scenarios"
 ]
 
