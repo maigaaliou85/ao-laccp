@@ -189,7 +189,9 @@ def show_advisory(condition, crypto, policy, key):
 
 
 def main():
-    st.set_page_config(page_title="AO-LACCP Multi-Agent Dashboard", layout="wide")
+    # The parent dashboard configures the page when this file is loaded as a module.
+    if __name__ == "__main__":
+        st.set_page_config(page_title="AO-LACCP Multi-Agent Dashboard", layout="wide")
     st.title("AO-LACCP: AI-Orchestrated Latency-Aware Cryptographic Control Plane")
     st.caption("Doctoral research demonstration | Synthetic inputs | Advisory recommendations")
     st.sidebar.header("Simulation settings")
@@ -216,7 +218,9 @@ def main():
         ai_default = st.sidebar.slider("Illustrative AI input", 0., 1., .6 if condition == "Normal" else .5)
         pqc_default = st.sidebar.slider("Illustrative PQC input", 0., 1., .7 if condition == "Normal" else .6)
         config = ("demo", num_agents, iterations, seed, condition, num_samples, ai_default, pqc_default, epsilon)
-        if st.sidebar.button("Run demonstration", type="primary", key="run_demo"):
+        run_clicked = st.sidebar.button("Run demonstration", type="primary", key="run_demo")
+        previous = st.session_state.get("demo_result")
+        if run_clicked or previous is None or previous[0] != config:
             rng = np.random.default_rng(seed)
             history = {}
             for agent in range(1, num_agents + 1):
@@ -276,7 +280,9 @@ def main():
         effectiveness = (0., mit_eff, esc_eff)
         overhead = (0., mit_ms, esc_ms)
         config = ("comparison", num_agents, iterations, seed, condition, category, shift, effectiveness, overhead)
-        if st.sidebar.button("Run matched comparison", type="primary", key="run_comparison"):
+        run_clicked = st.sidebar.button("Run matched comparison", type="primary", key="run_comparison")
+        previous = st.session_state.get("comparison_result")
+        if run_clicked or previous is None or previous[0] != config:
             # Separate reproducible training and evaluation random streams.
             train_ss, test_ss = np.random.SeedSequence(seed).spawn(2)
             q = train_q_table(train_ss)
@@ -313,8 +319,8 @@ def main():
                                     means.loc[POLICIES[2]] - means.loc[POLICIES[1]]],
                                    index=["AO minus original", "AO minus matched"])
         st.subheader("Four modeled outcomes")
-        st.dataframe(means.style.format("{:.5f}"), use_container_width=True)
-        st.dataframe(differences.style.format("{:+.5f}"), use_container_width=True)
+        st.dataframe(means.round(5), use_container_width=True)
+        st.dataframe(differences.round(5), use_container_width=True)
         st.caption("Descriptive demonstration results only. No significance tests are computed from these agent observations. "
                    "The formal study used 40 independent paired run-level differences.")
 
@@ -359,5 +365,5 @@ def main():
                 "a compliance audit, or additional formal dissertation evidence.")
 
 
-if __name__ == "__main__":
-    main()
+# Render both when executed directly and when dynamically loaded by dashboard.py.
+main()
